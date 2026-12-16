@@ -34,12 +34,14 @@ jobs:
       contents: read
       packages: write
       pull-requests: read
-    uses: seiunx-dev/ci-templates/.github/workflows/docker.yml@v1
+    uses: seiunx-dev/ci-templates/.github/workflows/docker.yml@6c3ac56187866304ae7b17d388b33ef4e7248467
     with:
       image: ghcr.io/team-haruki/haruki-3d-engine
       context: engine
       tag-prefix: engine-v
       promote-on-tag: true
+    secrets:
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
 
   exporter-gate:
     name: Exporter gate
@@ -60,9 +62,11 @@ jobs:
       contents: read
       packages: write
       pull-requests: read
-    uses: seiunx-dev/ci-templates/.github/workflows/docker.yml@v1
+    uses: seiunx-dev/ci-templates/.github/workflows/docker.yml@6c3ac56187866304ae7b17d388b33ef4e7248467
     with:
       image: ghcr.io/team-haruki/haruki-3d-exporter
       context: exporter
       tag-prefix: exporter-v
       promote-on-tag: true
+    secrets:
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
