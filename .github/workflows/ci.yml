@@ -167,12 +167,14 @@ jobs:
       contents: read
       packages: write
       pull-requests: read
-    uses: seiunx-dev/ci-templates/.github/workflows/docker.yml@v1
+    uses: seiunx-dev/ci-templates/.github/workflows/docker.yml@6c3ac56187866304ae7b17d388b33ef4e7248467
     with:
       defer-moving-tags: true # push :sha-* right away; :main moves after CI OK (docker-tags)
       image: ghcr.io/team-haruki/haruki-3d-engine # legacy name from the split repos
       context: engine
       tag-prefix: engine-v
+    secrets:
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
 
   docker-exporter:
     name: Docker exporter
@@ -182,13 +184,15 @@ jobs:
       contents: read
       packages: write
       pull-requests: read
-    uses: seiunx-dev/ci-templates/.github/workflows/docker.yml@v1
+    uses: seiunx-dev/ci-templates/.github/workflows/docker.yml@6c3ac56187866304ae7b17d388b33ef4e7248467
     with:
       defer-moving-tags: true # push :sha-* right away; :main moves after CI OK (docker-tags)
       image: ghcr.io/team-haruki/haruki-3d-exporter
       context: exporter
       tag-prefix: exporter-v
       cache-mode: max # oxipng cargo install + AssetStudio stages
+    secrets:
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
 
   workflows:
     name: Workflow lint
