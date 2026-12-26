@@ -9,7 +9,7 @@ import { indexBundle } from "./unityDrawSort";
 import { decode } from "@msgpack/msgpack";
 import type { HarukiOriginalAssetBundleElement } from "./bundleTypes";
 import { freeBuffer } from "./freeBytes";
-import { gameResource } from "./gameResources";
+import { gameResource,hasGameMeshes,MESH_FILE,provideGameMeshes } from "./gameResources";
 import { OriginalBundle } from "./unityBundle";
 
 export type OriginalCatalog = {
@@ -17,11 +17,12 @@ export type OriginalCatalog = {
   bundles: Map<string, HarukiOriginalAssetBundleElement>;
 };
 
-// The host side of a store: the AssetBundleInfo bytes and one bundle's bytes.
+// The host side of a store: the AssetBundleInfo bytes, one bundle's bytes, and gameMeshes.json as bytes.
 export type OriginalBundleHost = {
   onBundleIndex?: (index: import("./unityDrawSort").BundleIndex) => void;
   catalog(): Promise<Uint8Array>;
   bundle(element: HarukiOriginalAssetBundleElement, version: string): Promise<Uint8Array>;
+  gameMeshes(): Promise<Uint8Array>;
 };
 
 function check(ok: unknown, message: string): asserts ok {
@@ -91,6 +92,11 @@ export class OriginalBundleStore {
 
   byCab(cab: string): OriginalBundle | null {
     return this.byCabName.get(cab) ?? gameResource(cab);
+  }
+
+  // The meshes built into the game, before a bundle that may point at them is read (partMesh). Few bundles do.
+  async loadGameMeshes(bundle: OriginalBundle) {
+    if (!hasGameMeshes() && bundle.externalFiles.includes(MESH_FILE)) provideGameMeshes(await this.host.gameMeshes());
   }
 
   // Runs work that reads several bundles: none is evicted under it, whatever loads beside it.

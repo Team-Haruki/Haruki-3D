@@ -33,7 +33,7 @@ UNITY_BLEND_SHAPE_CUSTOM_TYPE,
 type UnityClipData,
 type UnityClipBinding,
 } from "../unity/unityAnimationClip";
-import { crc32 } from "../unity/partBuilder";
+import { crc32 } from "../unity/crc32";
 import { LAYER,kernelInput,kernelSteps,type ClipStep } from "./animationKernel";
 import { isStored,kernel,memory,slot } from "./gl/nodeStore.js";
 import { doubles,floats,hold,ints,letGo,type Held } from "./kernelMemory";

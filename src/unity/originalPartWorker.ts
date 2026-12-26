@@ -7,7 +7,8 @@ import type { PartRegistryEntry } from "../parts/runtimePartComposer";
 import type { HarukiOriginalAssetBundleElement } from "./bundleTypes";
 import { OriginalBundleStore,type OriginalBundleHost } from "./originalBundleStore";
 import { buildOriginalPart,type OriginalPartType } from "./partBuilder";
-import { extractTexturePayload,type OriginalTexturePayload } from "./originalTextures";
+import { extractTexturePayload } from "./texturePayload";
+import type { OriginalTexturePayload } from "./texturePixels";
 import { decodeUnityClip,type UnityClipData } from "./unityAnimationClip";
 import { heldBytes } from "./recentCache";
 import { ClassId } from "./unityBundle";
@@ -60,7 +61,7 @@ export type OriginalWorkerRequestBody = DistributiveOmit<OriginalWorkerRequest, 
 export type OriginalHostRequest = {
   hostRequest: number;
   contentId: number;
-  what: "catalog" | "bundle";
+  what: "catalog" | "bundle" | "gameMeshes";
   element?: HarukiOriginalAssetBundleElement;
   version?: string;
 };
@@ -92,6 +93,7 @@ function storeFor({ contentId, cacheBytes }: Pick<ContentRequest, "contentId" | 
       onBundleIndex: index => (self as unknown as Worker).postMessage({ index }),
       catalog: () => askMainThread(contentId, "catalog"),
       bundle: (element, version) => askMainThread(contentId, "bundle", element, version),
+      gameMeshes: () => askMainThread(contentId, "gameMeshes"),
     }, cacheBytes);
     stores.set(contentId, store);
   }
@@ -141,6 +143,7 @@ export async function buildOriginalPartRequest(request: Omit<OriginalPartRequest
     store.load(request.bundleName),
     request.colorBundleName ? store.load(request.colorBundleName) : Promise.resolve(null),
   ]);
+  await store.loadGameMeshes(bundle);
   const runtime = buildOriginalPart({
     entry: request.entry,
     partType: request.partType,
