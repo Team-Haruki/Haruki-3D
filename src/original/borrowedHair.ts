@@ -15,7 +15,8 @@ import * as THREE from "three";
 import type { OriginalPartProvider } from "../unity/originalPartProvider";
 import type { PartPackageSet,PartRegistryEntry,PartRuntimePackage } from "../parts/runtimePartComposer";
 import { decodeTexturePayloadRgba8,originalTextureSource } from "../unity/originalTextures";
-import { blendHairTones,borrowedHairTones,hairTones,medianTone,rasterizeUvMask,recolorHairAtlases,type HairTones,type RgbaPixels } from "./hairRecolor";
+import { WorkerPool } from "../unity/workerPool";
+import { blendHairTones,hairTones,rasterizeUvMask,recolorHair,type HairRecolorJob,type HairTones,type RgbaPixels } from "./hairRecolor";
 import { conformFaceEdge } from "./faceConform";
 import { recolorSkin,type SkinCodes } from "./skinRecolor";
 import { hairCylinderMap,hairMapRows,medianColor,paintHairShadow,rasterizeUvAttribute,SIDE_FROM } from "./faceHairShadow";
@@ -341,6 +342,10 @@ async function readAtlas(uri: string) {
   return { width, height, name, data: await decodeTexturePayloadRgba8(payload) };
 }
 
+// The colour and the shadow atlas side by side, about a third of a second each, while the page goes on.
+const recolouring = new WorkerPool<HairRecolorJob, Uint8Array[]>(
+  () => new Worker(new URL("./hairRecolor.worker.ts", import.meta.url), { type: "module" }), recolorHair, 2, 2_000);
+
 async function recoloredTextures(
   donorUri: string, donor: HairMeshes, palette: HairMeshes, skin: { donor: FaceSkin; role: FaceSkin },
   paletteImage: RgbaPixels, samples: ReturnType<typeof samplePalette>,
@@ -357,17 +362,19 @@ async function recoloredTextures(
       return spatialPalette(samples.left!, samples.right!, donorImage, meshes, skin.donor.face, side)
         ?? (side ? samples.right! : samples.left!);
     })
-    : [spatial ?? hairTones(paletteImage, meshMask(paletteImage.width, paletteImage.height, palette))];
-  // Skin painted on the hair (a hairline's gaps) takes the role's skin: each atlas's own face skin colour.
-  const donorSkin = skinIslandMask(skin.donor.face, skin.donor.keys, width, height);
-  const roleSkin = skinIslandMask(skin.role.face, skin.role.keys, paletteImage.width, paletteImage.height);
-  const fromSkin = donorSkin ? medianTone(donorImage, donorSkin) : null;
-  const toSkin = roleSkin ? medianTone(paletteImage, roleSkin) : null;
+    : spatial && [spatial];
   // The whole atlas copy: only the borrowed Hair mesh samples it (the face keeps the role's own atlas).
-  const from = borrowedHairTones(donorImage, donorMask);
-  const swap = fromSkin && toSkin ? { from: fromSkin, to: toSkin } : null;
-  return recolorHairAtlases(donorImage, from, targets, swap)
-    .map(pixels => dataTexture(pixels, width, height, `${donorImage.name} (recoloured)`));
+  const atlases = await recolouring.run({
+    donor: { width, height, data: donorImage.data },
+    donorMask,
+    palette: paletteImage,
+    targets,
+    paletteMask: targets ? null : meshMask(paletteImage.width, paletteImage.height, palette),
+    // Each atlas's own face skin colour.
+    donorSkin: skinIslandMask(skin.donor.face, skin.donor.keys, width, height),
+    paletteSkin: skinIslandMask(skin.role.face, skin.role.keys, paletteImage.width, paletteImage.height),
+  });
+  return atlases.map(pixels => dataTexture(pixels, width, height, `${donorImage.name} (recoloured)`));
 }
 
 function dataTexture(pixels: Uint8Array, width: number, height: number, name: string) {

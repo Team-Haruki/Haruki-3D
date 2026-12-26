@@ -6,6 +6,7 @@ import { OriginalBundleStore } from "../src/unity/originalBundleStore.ts";
 import { gameResource, MESH_FILE, partMesh } from "../src/unity/gameResources.ts";
 import { decodePixels, fractionToHalf } from "../src/unity/textureDecoding.ts";
 import { createOriginalTexture, decodeTexturePayloadRgba8 } from "../src/unity/originalTextures.ts";
+import { hairTones, recolorHair } from "../src/original/hairRecolor.ts";
 import table from "../src/unity/gameMeshes.json";
 
 test("the built-in meshes are asked for once, and only for a bundle that names their file", async () => {
@@ -56,4 +57,43 @@ test("an uncompressed texture needs no decoder: its channels are put in order", 
   assert.deepEqual([...await decodeTexturePayloadRgba8(payload)], [1, 2, 3, 4]);
   const texture = await createOriginalTexture(payload, { nativeAstc: false });
   assert.deepEqual([...texture.image.data], [1, 2, 3, 4]);
+});
+
+test("shader/live is read only for a host that asks what the bundles hold", async () => {
+  const bundles = { part: ["shader/live", "common"], common: [], "shader/live": [] };
+  const read = (name) => ({ cabName: `cab-${name}`, size: 1, name, objects: [], assetBundle: { m_Dependencies: bundles[name], m_PreloadTable: [], m_Container: [] } });
+  const unityFs = () => Uint8Array.of(0x55, 0x6e, 0x69, 0x74, 0x79, 0x46, 0x53, 0x00);
+  const load = async (more) => {
+    const asked = [];
+    const info = { version: "1", bundles: Object.fromEntries(Object.keys(bundles).map((bundleName) => [bundleName, { bundleName }])) };
+    await new OriginalBundleStore({
+      catalog: async () => new TextEncoder().encode(JSON.stringify(info)),
+      bundle: async ({ bundleName }) => { asked.push(bundleName); return unityFs(); },
+      gameMeshes: async () => { throw new Error("not read"); },
+      ...more,
+    }, undefined, read).load("part");
+    return asked;
+  };
+  assert.deepEqual(await load({}), ["part", "common"]);
+  assert.deepEqual(await load({ onBundleIndex: () => {} }), ["part", "shader/live", "common"]);
+});
+
+test("a hair is recoloured with the wearer's tones, or with the given ones, and its skin with the wearer's", () => {
+  const size = 8, pixels = (at) => {
+    const data = new Uint8Array(size * size * 4).fill(255);
+    for (let i = 0; i < size * size; i++) data.set(at(i % size, Math.floor(i / size)), i * 4);
+    return { width: size, height: size, data };
+  };
+  const mask = (at) => Uint8Array.from({ length: size * size }, (_, i) => Number(at(i % size, Math.floor(i / size))));
+  const hair = mask((x) => x < 6), face = mask((x) => x >= 6);
+  // Dark and main tone in rows; the right columns are skin.
+  const donor = pixels((x, y) => x >= 6 ? [250, 220, 200] : y < 3 ? [20, 20, 90] : [60, 60, 180]);
+  const palette = pixels((x, y) => x >= 6 ? [230, 190, 170] : y < 3 ? [110, 20, 20] : [220, 70, 70]);
+  const job = { donor, donorMask: hair, palette, targets: null, paletteMask: hair, donorSkin: face, paletteSkin: face };
+  const [red] = recolorHair(job);
+  const near = (at, to) => at.forEach((v, c) => assert.ok(Math.abs(v - to[c]) <= 3, `${at} is not ${to}`));
+  near([...red.slice((7 * size + 1) * 4, (7 * size + 1) * 4 + 3)], [220, 70, 70]);
+  near([...red.slice((7 * size + 7) * 4, (7 * size + 7) * 4 + 3)], [230, 190, 170]);
+  assert.equal(donor.data[(7 * size + 1) * 4], 60, "the donor's own pixels stay");
+  assert.deepEqual(recolorHair({ ...job, targets: [hairTones(palette, hair)], paletteMask: null }), [red]);
 });

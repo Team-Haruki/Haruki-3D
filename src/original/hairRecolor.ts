@@ -358,3 +358,24 @@ export function recolorHairAtlases(
   }
   return outputs.map(o => o.pixels);
 }
+
+/** One atlas to recolour, with nothing but pixels and masks in it: it can go to a worker (hairRecolor.worker.ts). */
+export type HairRecolorJob = {
+  donor: RgbaPixels;
+  donorMask: Uint8Array;
+  palette: RgbaPixels;
+  /** What the hair turns to; without targets, the tones of the wearer's hair (`paletteMask` in the palette). */
+  targets: (HairTones | HairPalette)[] | null;
+  paletteMask: Uint8Array | null;
+  /** The two faces' skin. The skin painted on the hair (a hairline's gaps) takes the wearer's. */
+  donorSkin: Uint8Array | null;
+  paletteSkin: Uint8Array | null;
+};
+
+/** The atlas once per target. */
+export function recolorHair({ donor, donorMask, palette, targets, paletteMask, donorSkin, paletteSkin }: HairRecolorJob): Uint8Array[] {
+  const to = targets ?? [hairTones(palette, paletteMask!)];
+  const fromSkin = donorSkin ? medianTone(donor, donorSkin) : null;
+  const toSkin = paletteSkin ? medianTone(palette, paletteSkin) : null;
+  return recolorHairAtlases(donor, borrowedHairTones(donor, donorMask), to, fromSkin && toSkin ? { from: fromSkin, to: toSkin } : null);
+}
