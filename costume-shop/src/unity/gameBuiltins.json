@@ -1,0 +1,93 @@
+[
+  [
+    "unity default resources",
+    10101,
+    "Shader",
+    "GUI/Text Shader",
+    "d85b9760b677ddd70bc34eb11aca07f72419733babfc73f9bde805fea5ce1ec1"
+  ],
+  [
+    "unity default resources",
+    10200,
+    "Mesh",
+    "pSphere1",
+    "7f42e737c7441a0d3aaecac6a7a05e5beb7f80ad9d47bf424dcbb79bd1064ef8"
+  ],
+  [
+    "unity default resources",
+    10202,
+    "Mesh",
+    "Cube",
+    "d8f0b9cf294e3ec49acb73d4a738a70b282c4e06890f354bb2ffe09c9be47b19"
+  ],
+  [
+    "unity default resources",
+    10206,
+    "Mesh",
+    "Cylinder",
+    "08d35810887944dd5a910300910893a50b18978072f25729fa3a62a853200f9a"
+  ],
+  [
+    "unity default resources",
+    10207,
+    "Mesh",
+    "Sphere",
+    "c4495d82afd6189fb73b70b42a2835b00fbbe16e14a19feab2bdde7ece7f15e6"
+  ],
+  [
+    "unity default resources",
+    10209,
+    "Mesh",
+    "Plane",
+    "2f4a5ee17d263469e0db65a691f17623ec514c5d69a4ecf4bd4daaba7e9ecf1b"
+  ],
+  [
+    "unity default resources",
+    10210,
+    "Mesh",
+    "Quad",
+    "a011b7668060df09340e550322f72f1ea635e5c8461ea3fbfb2a6f4071fff82a"
+  ],
+  [
+    "unity_builtin_extra",
+    6,
+    "Shader",
+    "Legacy Shaders/VertexLit",
+    "b8a7778953a692e095487691b60520a5133577ee9e8d2dcfc948a8de06dd45d7"
+  ],
+  [
+    "unity_builtin_extra",
+    7,
+    "Shader",
+    "Legacy Shaders/Diffuse",
+    "0c9a9fb5b53b96ba19841f618d3a92aed3c972fe0b1a7181992b5022e7010574"
+  ],
+  [
+    "unity_builtin_extra",
+    10720,
+    "Shader",
+    "Mobile/Particles/Additive",
+    "7de0fcab29d6e4c86747633b527085f803b306163ef8d1087c71d71fc69f7976"
+  ],
+  [
+    "unity_builtin_extra",
+    10721,
+    "Shader",
+    "Mobile/Particles/Alpha Blended",
+    "85fa6093c8cc2adff2e0db957cef8e54fabbc34badb7e4cb49a87fb9bba10074"
+  ],
+  [
+    "unity_builtin_extra",
+    10753,
+    "Shader",
+    "Sprites/Default",
+    "4cd08bfd25a678e1a06bcdd44ab32660cb01d97f2ceeac8387ebd5e7f62a7149"
+  ],
+  [
+    "unity_builtin_extra",
+    10757,
+    "Shader",
+    "Sprites/Mask",
+    "c45aed6d274b809d8b7fc872d7e9906c29eafbf98817e8596283ec8739c5adbc"
+  ]
+]

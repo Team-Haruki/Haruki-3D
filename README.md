@@ -4,6 +4,9 @@ Monorepo for the Project SEKAI Costume pipeline: an offline converter that
 turns character and costume Unity AssetBundles into runtime packages, and a
 browser engine for character assembly, wardrobe changes, and preview capture.
 
+- `costume-shop/` — the current costume shop for the browser, on its own: reads the
+  game's original bundles from a host, no conversion step
+  ([costume-shop/README.md](costume-shop/README.md)). It does not use the parts below.
 - `exporter/` — C# / .NET 9 offline converter. Reads Unity AssetBundles with
   the `sekai-modified` branch of
   [`seiunx-dev/AssetStudio`](https://github.com/seiunx-dev/AssetStudio) (an

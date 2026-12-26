@@ -14,6 +14,7 @@ costume bundles + masterdata -> exporter -> .msgpack.br packages -> engine (Cost
 
 | Path | What it is |
 |---|---|
+| `costume-shop/` | The current costume shop for the browser, on its own (bun, TypeScript, three.js r178). Reads original bundles from a host (`.hmv4`, `.bundle.br` or plain) and shares no code with the rest. See [costume-shop/README.md](costume-shop/README.md). |
 | `exporter/` | C# / .NET 9 offline converter (`Haruki-3D-Exporter.csproj`). Reads Unity AssetBundles through AssetStudio (`seiunx-dev/AssetStudio`, branch `sekai-modified`, pinned revision) and writes Brotli-compressed MessagePack runtime packages. |
 | `engine/` | TypeScript + Three.js browser runtime, npm package `haruki-3d-engine` (private), plus the persistent HTTP capture service `capture-server.mjs`. |
 | `contract/` | `SPEC.md`, the authoritative package format specification, and two cross-language suites: `roundtrip/` (ext-42 wire format) and `parity/` (path formulas, role identity table, registry rows). |
@@ -151,7 +152,8 @@ npm ci --prefix engine --ignore-scripts
 - Publish order for an export: changed part packages, cores, textures and role
   runtimes first, the runtime role catalog last.
 - Keep local config files, machine paths, and game assets out of the
-  repository. The repository contains no game assets.
+  repository. The only game content is the
+  shader programs in `costume-shop/src/materials/official/generated`.
 
 ## CI and release
 

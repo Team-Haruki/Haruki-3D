@@ -1,0 +1,21 @@
+import type { Object3D } from "three";
+
+export const TRS: number;
+export const memory: WebAssembly.Memory;
+export const isShared: boolean;
+export function moduleForHelpers(): WebAssembly.Module;
+export const kernel: Record<string, (...values: number[]) => number>;
+export function allocate(bytes: number): number;
+export function release(at: number, bytes: number): void;
+export const trs: Float64Array;
+export const versions: Float64Array;
+export const counter: Float64Array;
+export const locals: Float64Array;
+export const worlds: Float64Array;
+export const limits: Int32Array;
+export function slot(node: Object3D): number;
+export function kindOfNode(node: Object3D): 0 | 1 | 2 | 3;
+export function storeTransform<T extends Object3D>(node: T): T;
+export function fixMatrix<T extends Object3D>(node: T): T;
+export function fixWorldMatrix<T extends Object3D>(node: T): T;
+export function isStored(node: Object3D): boolean;
