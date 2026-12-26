@@ -9,7 +9,7 @@ import { indexBundle } from "./unityDrawSort";
 import { decode } from "@msgpack/msgpack";
 import type { HarukiOriginalAssetBundleElement } from "./bundleTypes";
 import { freeBuffer } from "./freeBytes";
-import { gameResource,hasGameMeshes,MESH_FILE,provideGameMeshes } from "./gameResources";
+import { gameResource,loadGameMeshes,MESH_FILE } from "./gameResources";
 import { OriginalBundle } from "./unityBundle";
 
 export type OriginalCatalog = {
@@ -96,7 +96,7 @@ export class OriginalBundleStore {
 
   // The meshes built into the game, before a bundle that may point at them is read (partMesh). Few bundles do.
   async loadGameMeshes(bundle: OriginalBundle) {
-    if (!hasGameMeshes() && bundle.externalFiles.includes(MESH_FILE)) provideGameMeshes(await this.host.gameMeshes());
+    if (bundle.externalFiles.includes(MESH_FILE)) await loadGameMeshes(() => this.host.gameMeshes());
   }
 
   // Runs work that reads several bundles: none is evicted under it, whatever loads beside it.

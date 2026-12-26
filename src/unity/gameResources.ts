@@ -9,12 +9,14 @@ import type { PPtr,SerializedObject } from "./unityFile";
 export const MESH_FILE = "unity default resources";
 
 let meshes: typeof import("./gameMeshes.json") | null = null;
+let loading: Promise<void> | null = null;
 
-export const hasGameMeshes = () => meshes !== null;
-
-// `bytes`: gameMeshes.json.
-export function provideGameMeshes(bytes: Uint8Array) {
-  meshes = JSON.parse(new TextDecoder().decode(bytes));
+// `ask` gives gameMeshes.json as bytes. Who comes while it is on its way waits for the same one; a failed one is asked for again.
+export function loadGameMeshes(ask: () => Promise<Uint8Array>): Promise<void> {
+  return loading ??= ask().then(bytes => { meshes = JSON.parse(new TextDecoder().decode(bytes)); }).catch(error => {
+    loading = null;
+    throw error;
+  });
 }
 
 const resources = new Map<string, OriginalBundle>();
