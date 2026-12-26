@@ -1,9 +1,23 @@
 // Generated from the 7.0/7.1 resource files. Each row is file, pathID, type, name, SHA-256.
-// Keep the original mesh streams so particles and prefabs use the same decoder and geometry.
+// Keep the original mesh streams so particles and prefabs use the same decoder and geometry. The streams
+// (gameMeshes.json) are a file of their own, loaded when a bundle needs them (OriginalBundleStore.loadGameMeshes).
 import rows from "./gameBuiltins.json";
-import meshes from "./gameMeshes.json";
 import { ClassId,OriginalBundle } from "./unityBundle";
 import type { PPtr,SerializedObject } from "./unityFile";
+
+// The file that has them.
+export const MESH_FILE = "unity default resources";
+
+let meshes: typeof import("./gameMeshes.json") | null = null;
+let loading: Promise<void> | null = null;
+
+// `ask` gives gameMeshes.json as bytes. Who comes while it is on its way waits for the same one; a failed one is asked for again.
+export function loadGameMeshes(ask: () => Promise<Uint8Array>): Promise<void> {
+  return loading ??= ask().then(bytes => { meshes = JSON.parse(new TextDecoder().decode(bytes)); }).catch(error => {
+    loading = null;
+    throw error;
+  });
+}
 
 const resources = new Map<string, OriginalBundle>();
 
@@ -12,6 +26,7 @@ function decodeBytes(data: string) {
 }
 
 function meshFields(id: number) {
+  if (!meshes) throw new Error(`The built-in mesh ${id} has not been loaded`);
   const mesh = meshes[String(id) as keyof typeof meshes];
   return {
     ...mesh,
@@ -25,7 +40,7 @@ export function gameResource(file: string): OriginalBundle | null {
   const key = file.toLowerCase();
   const cached = resources.get(key);
   if (cached) return cached;
-  if (key !== "unity default resources" && key !== "unity_builtin_extra") return null;
+  if (key !== MESH_FILE && key !== "unity_builtin_extra") return null;
   const objects = new Map<bigint, SerializedObject>();
   for (const [owner, id, type, name] of rows) {
     if (owner !== key) continue;

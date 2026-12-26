@@ -5,7 +5,7 @@
 
 import type { OfficialMaterialState } from "./officialMaterialState";
 import type { UnityColor } from "./sekaiLightComponents";
-import { crc32 } from "../../unity/partBuilder";
+import { crc32 } from "../../unity/crc32";
 import type { AnimatorScalarProperty } from "../unityPlayableAnimator";
 
 // Sekai.Rendering.SekaiEyeTiling

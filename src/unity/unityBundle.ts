@@ -118,6 +118,11 @@ export class OriginalBundle {
     return this.local(pptr)?.read<T>() ?? null;
   }
 
+  // The files that PPtrs of this bundle can point at.
+  get externalFiles(): string[] {
+    return this.serialized.externals.map(({ path }) => path.split("/").pop()!.toLowerCase());
+  }
+
   // External file of a PPtr: "archive:/CAB-x/CAB-x" -> "CAB-x" (the referenced bundle's cabName).
   externalCab(fileId: number): string | null {
     const path = fileId > 0 ? this.serialized.externals[fileId - 1]?.path ?? null : null;

@@ -12,7 +12,8 @@ import { characterMaster,commonMaster,type CostumeMaster,type RoleIndex } from "
 import type { Model3dMotionType } from "./model3dMotion";
 import type { UnityClipData } from "./unityAnimationClip";
 import type { OriginalPartType } from "./partBuilder";
-import { originalTextureSource,type OriginalTexturePayload } from "./originalTextures";
+import { originalTextureSource } from "./originalTextures";
+import type { OriginalTexturePayload } from "./texturePixels";
 import { heldBytes,RecentCache } from "./recentCache";
 import { readOriginalBytes,type HarukiCostumeMasterData,type HarukiCostumeShopContent,type HarukiCostumeSource } from "./originalContent";
 
@@ -79,6 +80,7 @@ export class OriginalPartProvider {
       const source = await this.content.provideBundle(element, { version, signal });
       return new Uint8Array(await readOriginalBytes(source, signal));
     },
+    gameMeshes: async () => new TextEncoder().encode(JSON.stringify((await import("./gameMeshes.json")).default)),
   };
 
   // Starts the worker before there is something to build.
@@ -253,12 +255,12 @@ export class OriginalPartProvider {
     return (await bytes).slice();
   }
 
-  // A worker question: the AssetBundleInfo or one bundle, from the host.
+  // A worker question: the AssetBundleInfo or one bundle, from the host, or the built-in meshes.
   private async answer(worker: Worker, request: OriginalHostRequest, lane: number) {
     try {
       const bytes = request.what === "catalog"
         ? await this.host.catalog()
-        : await this.bundleFor(request, lane);
+        : request.what === "gameMeshes" ? await this.host.gameMeshes() : await this.bundleFor(request, lane);
       const buffer = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
         ? bytes.buffer as ArrayBuffer
         : bytes.slice().buffer;
