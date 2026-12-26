@@ -12,12 +12,14 @@ import type { OriginalTexturePayload } from "./texturePixels";
 import { decodeUnityClip,type UnityClipData } from "./unityAnimationClip";
 import { heldBytes } from "./recentCache";
 import { ClassId } from "./unityBundle";
+import type { BundleIndex } from "./unityDrawSort";
 import { getMasterGameCharacterUnit,getModel3DMotionBundleName,type Model3dMotionType } from "./model3dMotion";
 import { buildRoleIndex,type CharacterMaster,type CommonMaster } from "./costumeIndex";
 
 // Every request names the host content (OriginalPartProvider) it reads.
 // `cacheBytes`: what its store keeps (HarukiCostumeShopContent.cache.bundleBytes), read when the store is made.
-type ContentRequest = { id: number; contentId: number; cacheBytes?: number };
+// `indexed`: the host wants every bundle's index (HarukiCostumeShopContent.onBundleIndex), read then, too.
+type ContentRequest = { id: number; contentId: number; cacheBytes?: number; indexed?: boolean };
 
 export type OriginalPartRequest = ContentRequest & {
   kind: "part";
@@ -86,11 +88,11 @@ function askMainThread(contentId: number, what: OriginalHostRequest["what"], ele
 
 const stores = new Map<number, OriginalBundleStore>();
 
-function storeFor({ contentId, cacheBytes }: Pick<ContentRequest, "contentId" | "cacheBytes">) {
+function storeFor({ contentId, cacheBytes, indexed }: Pick<ContentRequest, "contentId" | "cacheBytes" | "indexed">) {
   let store = stores.get(contentId);
   if (!store) {
     store = new OriginalBundleStore(hosts.get(contentId) ?? {
-      onBundleIndex: index => (self as unknown as Worker).postMessage({ index }),
+      ...indexed && { onBundleIndex: (index: BundleIndex) => (self as unknown as Worker).postMessage({ index }) },
       catalog: () => askMainThread(contentId, "catalog"),
       bundle: (element, version) => askMainThread(contentId, "bundle", element, version),
       gameMeshes: () => askMainThread(contentId, "gameMeshes"),

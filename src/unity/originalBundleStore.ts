@@ -19,11 +19,15 @@ export type OriginalCatalog = {
 
 // The host side of a store: the AssetBundleInfo bytes, one bundle's bytes, and gameMeshes.json as bytes.
 export type OriginalBundleHost = {
+  // Without it nobody asks what is in shader/live: the materials name their shaders by path id, and the kernel draws with
+  // tables of its own. It is not read then.
   onBundleIndex?: (index: import("./unityDrawSort").BundleIndex) => void;
   catalog(): Promise<Uint8Array>;
   bundle(element: HarukiOriginalAssetBundleElement, version: string): Promise<Uint8Array>;
   gameMeshes(): Promise<Uint8Array>;
 };
+
+export const SHADERS = "shader/live";
 
 function check(ok: unknown, message: string): asserts ok {
   if (!ok) throw new Error(message);
@@ -113,7 +117,8 @@ export class OriginalBundleStore {
   // The bundle and, recursively, its dependencies (AssetBundle.m_Dependencies).
   async load(name: string): Promise<OriginalBundle> {
     const bundle = await this.loadOne(name);
-    await Promise.all(bundle.assetBundle.m_Dependencies.map((dep) => this.load(dep)));
+    const needed = bundle.assetBundle.m_Dependencies.filter((name) => name !== SHADERS || this.host.onBundleIndex);
+    await Promise.all(needed.map((dep) => this.load(dep)));
     return bundle;
   }
 
@@ -170,7 +175,7 @@ export class OriginalBundleStore {
     for (const name of this.open.keys()) {
       if (this.total <= this.cacheBytes) break;
       const size = this.sizes.get(name);
-      if (name === keep || name === "shader/live" || size === undefined) continue;
+      if (name === keep || name === SHADERS || size === undefined) continue;
       void this.open.get(name)!.then((b) => {
         // Only this bundle's entry: the same CAB may already be open again.
         if (this.byCabName.get(b.cabName) === b) this.byCabName.delete(b.cabName);

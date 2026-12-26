@@ -65,11 +65,11 @@ export class OriginalPartProvider {
 
   constructor(readonly content: HarukiCostumeShopContent) {
     this.parts = new RecentCache(content.cache?.partBytes ?? PART_BYTES, (part) => this.partBytes.get(part) ?? 0);
+    if (content.onBundleIndex) this.host.onBundleIndex = (index) => content.onBundleIndex?.(index);
   }
 
   // The host side of the worker's store.
   private readonly host: OriginalBundleHost = {
-    onBundleIndex: index => this.content.onBundleIndex?.(index),
     catalog: async () => {
       const signal = this.abort.signal;
       const info = this.content.assetBundleInfo;
@@ -213,7 +213,7 @@ export class OriginalPartProvider {
 
   private async post(request: WorkerRequest, lane = 0): Promise<Reply> {
     if (this.abort.signal.aborted) throw new Error("the content was released");
-    const message = { ...request, contentId: this.id, cacheBytes: this.content.cache?.bundleBytes } as OriginalWorkerRequestBody;
+    const message = { ...request, contentId: this.id, cacheBytes: this.content.cache?.bundleBytes, indexed: this.content.onBundleIndex !== undefined } as OriginalWorkerRequestBody;
     if (typeof Worker === "undefined") {
       this.inPlace ??= import("./originalPartWorker").then((worker) => {
         worker.registerOriginalHost(this.id, this.host);

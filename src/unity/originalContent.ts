@@ -52,6 +52,8 @@ export type HarukiCostumeMasterData = {
 };
 
 export type HarukiCostumeShopContent = {
+  // What each bundle read holds, shader/live too, for a page that sorts its draws as the game does. Without it shader/live
+  // is not read. Set it before the content is used.
   onBundleIndex?: (index: import("./unityDrawSort").BundleIndex) => void;
   // The version's AssetBundleInfo as the game API returns it: decrypted MessagePack (JP / EN) or
   // AssetBundleInfoNew.json (ROW). Its names answer ExistsBundleFile; its rows are passed to provideBundle. A function
