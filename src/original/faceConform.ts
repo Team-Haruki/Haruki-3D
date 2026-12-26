@@ -134,18 +134,29 @@ export function matchEdge(own: THREE.Vector3[], target: { points: THREE.Vector3[
   }
   const m = samples.length;
   const reach = Math.max(2, Math.ceil(REACH / SAMPLE_STEP));
-  // The deviation of chord (j, j + d), j + d taken around the loop.
-  const deviation = (j: number, d: number) => {
-    const a = samples[j % m]!, b = samples[(j + d) % m]!;
-    const ab = new THREE.Vector3().subVectors(b, a), q = new THREE.Vector3();
-    const length = ab.lengthSq() || 1;
-    let worst = 0;
-    for (let k = 1; k < d; k++) {
-      const p = samples[(j + k) % m]!;
-      const t = Math.min(1, Math.max(0, q.subVectors(p, a).dot(ab) / length));
-      worst = Math.max(worst, q.copy(a).addScaledVector(ab, t).distanceToSquared(p));
+  const sx = Float64Array.from(samples, (p) => p.x), sy = Float64Array.from(samples, (p) => p.y), sz = Float64Array.from(samples, (p) => p.z);
+  // The deviations of the chords (j, j + d), d up to `reach`, j + d taken around the loop. All edge points ask for the same ones,
+  // so a sample's are worked out once, the first time.
+  const rows: (Float64Array | undefined)[] = [];
+  const deviations = (j: number) => {
+    const known = rows[j];
+    if (known) return known;
+    const row = rows[j] = new Float64Array(reach + 1);
+    const ax = sx[j]!, ay = sy[j]!, az = sz[j]!;
+    for (let d = 1; d <= reach; d++) {
+      const b = (j + d) % m;
+      const x = sx[b]! - ax, y = sy[b]! - ay, z = sz[b]! - az;
+      const length = x * x + y * y + z * z || 1;
+      let worst = 0;
+      for (let k = 1; k < d; k++) {
+        const p = (j + k) % m, px = sx[p]!, py = sy[p]!, pz = sz[p]!;
+        const t = Math.min(1, Math.max(0, ((px - ax) * x + (py - ay) * y + (pz - az) * z) / length));
+        const dx = ax + x * t - px, dy = ay + y * t - py, dz = az + z * t - pz;
+        worst = Math.max(worst, dx * dx + dy * dy + dz * dz);
+      }
+      row[d] = worst;
     }
-    return worst;
+    return row;
   };
   const count = own.length;
   // cost[i][j]: the best cost with point i on sample j (j counted from the start, below m).
@@ -153,13 +164,15 @@ export function matchEdge(own: THREE.Vector3[], target: { points: THREE.Vector3[
   for (let i = 0; i < count; i++) { cost.push(new Float64Array(m).fill(Infinity)); from.push(new Int32Array(m).fill(-1)); }
   cost[0]![0] = own[0]!.distanceToSquared(samples[0]!);
   for (let i = 1; i < count; i++) {
-    const p = own[i]!;
+    const p = own[i]!, moved = Float64Array.from(samples, (sample) => p.distanceToSquared(sample));
+    const before = cost[i - 1]!, now = cost[i]!, origin = from[i]!;
     for (let j = 0; j < m; j++) {
-      const previous = cost[i - 1]![j]!;
+      const previous = before[j]!;
       if (!Number.isFinite(previous)) continue;
+      const row = deviations(j);
       for (let d = 1; d <= reach && j + d < m; d++) {
-        const c = previous + p.distanceToSquared(samples[j + d]!) + DEVIATION_WEIGHT * deviation(j, d);
-        if (c < cost[i]![j + d]!) { cost[i]![j + d] = c; from[i]![j + d] = j; }
+        const c = previous + moved[j + d]! + DEVIATION_WEIGHT * row[d]!;
+        if (c < now[j + d]!) { now[j + d] = c; origin[j + d] = j; }
       }
     }
   }
@@ -168,7 +181,7 @@ export function matchEdge(own: THREE.Vector3[], target: { points: THREE.Vector3[
   for (let j = 0; j < m; j++) {
     const c = cost[count - 1]![j]!;
     if (!Number.isFinite(c) || m - j > reach) continue;
-    const total = c + DEVIATION_WEIGHT * deviation(j, m - j);
+    const total = c + DEVIATION_WEIGHT * deviations(j)[m - j]!;
     if (total < best) { best = total; end = j; }
   }
   if (end < 0) return own.map((p) => p.clone());
