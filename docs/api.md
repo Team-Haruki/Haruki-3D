@@ -235,7 +235,7 @@ The face's colour texture is redrawn around the new hair (`src/original/faceHair
 shadow from the hair's geometry (a face texel is under the bangs when the hair at its angle and height
 around the head's vertical axis lies farther out), at the strength the role's own painted shadow has at that height;
 the sides (temples, behind the ears) and the rest in the role's skin colour; the ear and small islands as painted.
-The Hair material's `_MainTex` / `_ShadowTex` are copies of the donor's atlas recoloured whole
+The Hair material's `_MainTex` / `_ShadowTex` are copies of the donor's atlas, recoloured where the hair lies
 (`src/original/hairRecolor.ts`; only the borrowed Hair mesh samples them). A hair is painted in a darker and a main
 flat tone with lines and highlights on them, and its `_ValueTex` (blue: 0 or 0.5) tells the two apart. The donor's own
 flat colours, its dyes included, become the role's two, taken the same way from its default hair; lines and highlights
