@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Guidance for coding agents and contributors. `CLAUDE.md` only points here.
+Guidance for coding agents and contributors. `CLAUDE.md` only imports this file.
 
 The repository is the costume shop of the game for a browser: TypeScript, three.js r178, C compiled to WebAssembly. [README.md](README.md)
 says what is where, [docs/api.md](docs/api.md) what a page can ask for.
