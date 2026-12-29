@@ -4,10 +4,10 @@
 // of a gender, so the borrowed part is the donor's part (its hierarchy, Hair mesh, spring bones and hair controller)
 // with the role's own Face mesh, face materials and eye controller put back, the Face mesh's bones rebound by path to
 // the donor's hierarchy (the role's own hair bones, which the Face mesh lists without weighing on them, go to Head).
-// Faces still differ by a few percent (half-width 0.051 - 0.059 m in head space, 2026-11-14), so the Hair mesh is
-// pushed out where the role's face reaches farther than the donor's (fitHairToFace). The borrowed hair joins the role's part
-// set as a registry entry of its own (costume3dId -<donor hair costume3dId>, packagePath under "borrowed-hair:"), its
-// hair material's colour and shadow textures swapped for recoloured copies under "original:recolor/..." uris (the
+// Faces still differ by a few percent (half-width 0.051 - 0.059 m in head space, 2026-11-14), so the role's face takes
+// the donor face's outer edge, the donor's ears and the donor's skin where it has none itself, and the Hair mesh follows
+// the role's face where the two lie apart (joinFaceAndHair). The borrowed hair joins the role's part set as a registry
+// entry of its own (costume3dId -<donor hair costume3dId>, packagePath under "borrowed-hair:"), its hair material's colour and shadow textures swapped for recoloured copies under "original:recolor/..." uris (the
 // donor's own atlas is left as it is), and the role's face colour texture for a copy with the forehead's hair shadow
 // redrawn from the borrowed hair's geometry (faceHairShadow.ts) under an "original:hairshadow/..." uri.
 
@@ -15,22 +15,23 @@ import * as THREE from "three";
 import type { OriginalPartProvider } from "../unity/originalPartProvider";
 import type { PartPackageSet,PartRegistryEntry,PartRuntimePackage } from "../parts/runtimePartComposer";
 import { decodeTexturePayloadRgba8,originalTextureSource } from "../unity/originalTextures";
-import { WorkerPool } from "../unity/workerPool";
-import { blendHairTones,hairTones,rasterizeUvMask,recolorHair,type HairRecolorJob,type HairTones,type RgbaPixels } from "./hairRecolor";
-import { conformFaceEdge } from "./faceConform";
+import { ornamentMask,type HairParts } from "./hairOrnaments";
+import { blendHairTones,hairClasses,rasterizeUvMask,type HairTones,type RgbaPixels } from "./hairRecolor";
+import { hairWork } from "./hairWork";
+import { conformFaceEdge,nearestOnSkin,outerEdge,splitEars,uncoveredSkin,unturnedTriangles,type HeadSkin } from "./faceConform";
 import { recolorSkin,type SkinCodes } from "./skinRecolor";
 import { hairCylinderMap,hairMapRows,medianColor,paintHairShadow,rasterizeUvAttribute,SIDE_FROM } from "./faceHairShadow";
 
 const PREFIX = "borrowed-hair:";
 const BODY_PREFIX = "borrowed-body:";
 const RECOLORED = ["_MainTex", "_ShadowTex"] as const;
-// The face outline fields: cells of 10 x 10 degrees over directions from the head's centre.
-const FIELD_ROWS = 18;
-const FIELD_COLUMNS = 36;
-// The fitted hair's room over the role's face (a hair a little wide hides; a face poking through shows), and how far
-// it moves in and out at most (metres).
-const FIT_ROOM = 0.0015;
-const FIT_LIMITS = [-0.004, 0.012] as const;
+// How far around a point of the role's face that lies off the donor's the hair follows it, and how much at most
+// (metres).
+const FIT_SPREAD = 0.008;
+const FIT_LIMIT = 0.012;
+// Along the donor face's outer edge, where the wearer's skin is the donor's, the hair stays: up to the first distance,
+// free from the second (metres).
+const FIT_EDGE = [0.006, 0.015] as const;
 
 type BorrowedSource = {
   source: PartRegistryEntry;
@@ -172,7 +173,9 @@ export async function buildBorrowedBodyPackage(
   } as unknown as PartRuntimePackage;
 }
 
-type HairMeshes = { meshes: NativeMesh[]; uris: Partial<Record<(typeof RECOLORED)[number], string>> };
+// The hair's painted tones per texel (hairRecolor.ts).
+const VALUE = "_ValueTex" as const;
+type HairMeshes = { meshes: NativeMesh[]; uris: Partial<Record<(typeof RECOLORED)[number] | typeof VALUE, string>> };
 
 type NativeMesh = {
   meshName: string;
@@ -199,7 +202,7 @@ type MaterialSlot = {
 };
 
 // The Hair mesh of a hair part (every mesh when none is named so): its UVs and triangles, and the colour / shadow
-// texture uris of its material.
+// texture uris of its material, and its value texture's.
 function hairMeshes(part: PartRuntimePackage): HairMeshes {
   const all = ((part as { nativeMeshes?: { meshes?: NativeMesh[] } }).nativeMeshes?.meshes ?? []);
   const named = all.filter((m) => m.meshName === "Hair");
@@ -208,7 +211,7 @@ function hairMeshes(part: PartRuntimePackage): HairMeshes {
   const slots = ((part as { materialSlots?: MaterialSlot[] }).materialSlots ?? [])
     .filter((s) => keys.has(`${s.meshName}|${s.materialKey}`));
   const uris: HairMeshes["uris"] = {};
-  for (const name of RECOLORED) {
+  for (const name of [...RECOLORED, VALUE] as const) {
     const uri = slots.flatMap((s) => s.rawMaterial.textureProperties).find((t) => t.name === name && t.uri)?.uri;
     if (uri) uris[name] = uri;
   }
@@ -257,30 +260,30 @@ function hairCoordinates(meshes: NativeMesh[], face: NativeMesh | undefined, wid
   return { mask, across: (i: number) => xyz[i * 3]!, lengthAt: (i: number) => (high - xyz[i * 3 + 1]!) / (high - low) };
 }
 
-// Sample the wearer's atlas on a small UV grid. Require a strong lightness split across the crown
-// or a strong chromatic change down the strands, to avoid interpreting ordinary shading as a dye.
-function samplePalette(image: RgbaPixels, hair: HairMeshes, face: NativeMesh | undefined) {
-  const size = 128;
+// The wearer's tones over the whole hair and on its parts: left and right of the crown, the roots and the tips (at a
+// quarter of the atlas's texels). Parts of too few texels are null.
+async function samplePalette(image: RgbaPixels, value: RgbaPixels | null, hair: HairMeshes, face: NativeMesh | undefined) {
+  const classes = hairClasses(image, meshMask(image.width, image.height, hair), value);
+  const size = 256;
   const at = hairCoordinates(hair.meshes, face, size, size);
-  if (!at) return null;
   const data = new Uint8Array(size * size * 4);
-  const sides = [new Uint8Array(size * size), new Uint8Array(size * size)];
-  const ends = [new Uint8Array(size * size), new Uint8Array(size * size)];
-  for (let i = 0; i < at.mask.length; i++) {
+  const parts = Array.from({ length: 4 }, () => new Uint8Array(size * size));
+  for (let i = 0; at && i < at.mask.length; i++) {
     if (!at.mask[i]) continue;
     const x = Math.floor((i % size + 0.5) * image.width / size);
     const y = Math.floor((Math.floor(i / size) + 0.5) * image.height / size);
-    const j = (y * image.width + x) * 4;
-    for (let c = 0; c < 3; c++) data[i * 4 + c] = image.data[j + c]!;
+    const j = y * image.width + x;
+    for (let c = 0; c < 3; c++) data[i * 4 + c] = image.data[j * 4 + c]!;
     const a = at.across(i), t = at.lengthAt(i);
-    if (Math.abs(a) > 0.015 && t < 0.55) sides[a < 0 ? 0 : 1]![i] = 1;
-    if (t < 0.3 || t > 0.75) ends[t < 0.3 ? 0 : 1]![i] = 1;
+    if (Math.abs(a) > 0.015 && t < 0.55) parts[a < 0 ? 0 : 1]![i] = classes[j]!;
+    if (t < 0.3 || t > 0.75) parts[t < 0.3 ? 2 : 3]![i] = classes[j]!;
   }
-  const sample = (mask: Uint8Array) => mask.reduce((n, v) => n + v, 0) >= 100
-    ? hairTones({ width: size, height: size, data }, mask) : null;
-  const [left, right] = sides.map(sample);
-  const [root, tip] = ends.map(sample);
-  return { left, right, root, tip };
+  const enough = parts.map((part) => part.reduce((n, v) => n + (v ? 1 : 0), 0) >= 400);
+  const small = { width: size, height: size, data };
+  const [all, ...found] = await hairWork("hairTonesOf", [{ image, classes }, ...parts.filter((_, k) => enough[k]).map((part) => ({ image: small, classes: part }))]);
+  check(all, "the wearer's hair covers no texel");
+  const [left, right, root, tip] = enough.map((some) => (some ? found.shift()! : null));
+  return { all, left: left!, right: right!, root: root!, tip: tip! };
 }
 
 // A split colour needs separate material groups because mirrored strands can share the same UVs.
@@ -305,8 +308,11 @@ function splitHair(mesh: NativeMesh, face: NativeMesh | undefined) {
   }));
 }
 
+// How wide a split dye's two colours run into each other at the crown (metres): about two texels.
+const SPLIT_WIDTH = 0.0012;
+
 // Evaluate the colour per texel even on the split's centre triangles. Both groups follow the
-// same 4 mm transition at the crown instead of drawing a seam along triangle edges.
+// same transition at the crown instead of drawing a seam along triangle edges.
 function spatialPalette(
   start: HairTones, end: HairTones, donor: RgbaPixels, meshes: NativeMesh[],
   donorFace: NativeMesh | undefined, side?: number
@@ -318,7 +324,7 @@ function spatialPalette(
   if (side === 1) index.fill(255);
   for (let i = 0; i < index.length; i++) {
     if (!uv.mask[i]) continue;
-    const t = side === undefined ? (uv.lengthAt(i) - 0.3) / 0.6 : 0.5 + uv.across(i) / 0.004;
+    const t = side === undefined ? (uv.lengthAt(i) - 0.3) / 0.6 : 0.5 + uv.across(i) / SPLIT_WIDTH;
     index[i] = Math.round(255 * Math.min(1, Math.max(0, t)));
   }
   // Extend the palette one texel for bilinear samples just outside an island.
@@ -342,34 +348,31 @@ async function readAtlas(uri: string) {
   return { width, height, name, data: await decodeTexturePayloadRgba8(payload) };
 }
 
-// The colour and the shadow atlas side by side, about a third of a second each, while the page goes on.
-const recolouring = new WorkerPool<HairRecolorJob, Uint8Array[]>(
-  () => new Worker(new URL("./hairRecolor.worker.ts", import.meta.url), { type: "module" }), recolorHair, 2, 2_000);
-
 async function recoloredTextures(
-  donorUri: string, donor: HairMeshes, palette: HairMeshes, skin: { donor: FaceSkin; role: FaceSkin },
-  paletteImage: RgbaPixels, samples: ReturnType<typeof samplePalette>,
-  split: ReturnType<typeof splitHair>, gradient: boolean
+  donorUri: string, donor: HairMeshes, skin: { donor: FaceSkin; role: FaceSkin },
+  paletteImage: RgbaPixels, samples: Awaited<ReturnType<typeof samplePalette>>, donorValue: RgbaPixels | null,
+  split: ReturnType<typeof splitHair>, gradient: boolean, partsOf: () => Promise<HairParts>
 ) {
-  const donorImage = await readAtlas(donorUri);
+  const [donorImage, parts] = await Promise.all([readAtlas(donorUri), partsOf()]);
   const { width, height } = donorImage;
-  const donorMask = meshMask(width, height, donor);
-  const spatial = gradient && samples?.root && samples.tip
+  const spatial = gradient && samples.root && samples.tip
     ? spatialPalette(samples.root, samples.tip, donorImage, donor.meshes, skin.donor.face) : null;
-  const targets = split && samples?.left && samples.right
+  const targets = split && samples.left && samples.right
     ? split.map((sub, side) => {
       const meshes = [{ ...donor.meshes[0]!, submeshes: [sub] }];
       return spatialPalette(samples.left!, samples.right!, donorImage, meshes, skin.donor.face, side)
         ?? (side ? samples.right! : samples.left!);
     })
-    : spatial && [spatial];
+    : [spatial ?? samples.all];
   // The whole atlas copy: only the borrowed Hair mesh samples it (the face keeps the role's own atlas).
-  const atlases = await recolouring.run({
+  const atlases = await hairWork("recolorHair", {
     donor: { width, height, data: donorImage.data },
-    donorMask,
-    palette: paletteImage,
+    donorValue,
+    donorMask: meshMask(width, height, donor),
+    // Ornaments painted on the atlas are no hair: they neither count for its tones nor take the dye.
+    ornaments: ornamentMask(parts, width, height),
     targets,
-    paletteMask: targets ? null : meshMask(paletteImage.width, paletteImage.height, palette),
+    palette: paletteImage,
     // Each atlas's own face skin colour.
     donorSkin: skinIslandMask(skin.donor.face, skin.donor.keys, width, height),
     paletteSkin: skinIslandMask(skin.role.face, skin.role.keys, paletteImage.width, paletteImage.height),
@@ -435,101 +438,58 @@ function headFrame(extents: readonly (readonly [number, number])[]): HeadFrame {
   };
 }
 
-// A Head-space point's direction from the frame's centre: (row, column) in field cells, and its distance.
-function direction(frame: HeadFrame, point: THREE.Vector3, offset = new THREE.Vector3()) {
-  offset.subVectors(point, frame.center);
-  const r = offset.length();
-  const theta = Math.acos(Math.min(1, Math.max(-1, offset.dot(frame.up) / (r || 1))));
-  const phi = Math.atan2(offset.dot(frame.across), offset.dot(frame.front));
-  return { row: (theta / Math.PI) * FIELD_ROWS - 0.5, column: ((phi + Math.PI) / (2 * Math.PI)) * FIELD_COLUMNS - 0.5, r };
-}
-
-// A Face mesh's outline: per direction cell, the farthest vertex's distance from the centre (NaN: none there).
-function faceOutline(mesh: NativeMesh, frame: HeadFrame, only?: Uint8Array | null) {
-  const field = new Float32Array(FIELD_ROWS * FIELD_COLUMNS).fill(Number.NaN);
-  const toHead = headSpace(mesh);
-  const positions = mesh.positions;
-  if (!toHead || !positions) return field;
+/**
+ * Hair fitted to the wearer's face (Head-space positions): where the face lies outside the donor's skin, the hair over it
+ * moves out from the head's centre as far (Gaussian over FIT_SPREAD, at most FIT_LIMIT), so temples and brow stay under
+ * the hair; where it lies inside (a narrower face), the hair moves in as far, or its underside shows at the temples from
+ * below. At the donor's outer edge the hair stays as it lies on the donor's own skin, which the face takes there: moved
+ * out it stands off the nape and the ears (2026-12-29). `only` limits the face's points (its own skin island, not the ears).
+ */
+export function fitHairToFace(hair: Float32Array, face: HeadSkin, donor: HeadSkin, center: THREE.Vector3, only: Uint8Array | null = null): Float32Array {
+  const nearest = nearestOnSkin(donor);
   const v = new THREE.Vector3();
-  for (let i = 0; i + 2 < positions.length; i += 3) {
-    if (only && !only[i / 3]) continue;
-    v.set(positions[i]!, positions[i + 1]!, positions[i + 2]!).applyMatrix4(toHead);
-    const { row, column, r } = direction(frame, v);
-    const cell = Math.min(FIELD_ROWS - 1, Math.max(0, Math.round(row))) * FIELD_COLUMNS + (((Math.round(column) % FIELD_COLUMNS) + FIELD_COLUMNS) % FIELD_COLUMNS);
-    if (!(field[cell]! >= r)) field[cell] = r;
-  }
-  return field;
-}
-
-/**
- * How far the hair moves out, per direction cell: the role's face outline over the donor's where both have one, plus
- * FIT_ROOM, eased to 0 away from the face (two weighted 3 x 3 blurs) and kept within FIT_LIMITS.
- */
-export function faceFitField(roleOutline: Float32Array, donorOutline: Float32Array) {
-  let value = new Float32Array(roleOutline.length), weight = new Float32Array(roleOutline.length);
-  for (let i = 0; i < value.length; i++) {
-    if (Number.isFinite(roleOutline[i]!) && Number.isFinite(donorOutline[i]!)) {
-      value[i] = roleOutline[i]! - donorOutline[i]! + FIT_ROOM;
-      weight[i] = 1;
+  const pushes: { p: THREE.Vector3; push: number }[] = [];
+  // Its vertices and its edges' middles: between vertices a centimetre apart a narrow temple sinks by another millimetre.
+  const samples = new Map<string, THREE.Vector3>();
+  for (const t of eachTriangle(face.triangles)) {
+    if (only && t.some((i) => !only[i])) continue;
+    for (const [a, b] of [[t[0]!, t[0]!], [t[1]!, t[1]!], [t[2]!, t[2]!], [t[0]!, t[1]!], [t[1]!, t[2]!], [t[2]!, t[0]!]] as const) {
+      const key = a < b ? `${a},${b}` : `${b},${a}`;
+      if (!samples.has(key)) samples.set(key, new THREE.Vector3().fromArray(face.positions, a * 3).add(v.fromArray(face.positions, b * 3)).multiplyScalar(0.5));
     }
   }
-  const blur = (source: Float32Array) => {
-    const out = new Float32Array(source.length);
-    for (let row = 0; row < FIELD_ROWS; row++) {
-      for (let column = 0; column < FIELD_COLUMNS; column++) {
-        let sum = 0;
-        for (let dr = -1; dr <= 1; dr++) {
-          const r = Math.min(FIELD_ROWS - 1, Math.max(0, row + dr));
-          for (let dc = -1; dc <= 1; dc++) sum += source[r * FIELD_COLUMNS + ((column + dc + FIELD_COLUMNS) % FIELD_COLUMNS)]!;
-        }
-        out[row * FIELD_COLUMNS + column] = sum / 9;
-      }
+  for (const p of samples.values()) {
+    const hit = nearest(p);
+    // Past the donor's edge there is no donor skin to compare with.
+    if (!hit || hit.corners.length < 3) continue;
+    const push = Math.max(-FIT_LIMIT, Math.min(FIT_LIMIT, v.subVectors(p, hit.point).dot(hit.normal)));
+    // The hair lies on the donor's skin: how near it is to a place of a lower face is measured from there.
+    if (Math.abs(push) > 1e-4) pushes.push({ p: push > 0 ? p : hit.point, push });
+  }
+  const out = hair.slice();
+  if (!pushes.length) return out;
+  const edge = outerEdge(donor).map((i) => new THREE.Vector3().fromArray(donor.positions, i * 3));
+  for (let i = 0; i + 2 < out.length; i += 3) {
+    v.fromArray(hair, i);
+    let outward = 0, inward = 0;
+    for (const { p, push } of pushes) {
+      const d2 = p.distanceToSquared(v);
+      if (d2 >= 16 * FIT_SPREAD * FIT_SPREAD) continue;
+      // Hair lying on lower skin follows it wholly, or its edge stands off the temple.
+      const d = push > 0 ? Math.sqrt(d2) : Math.max(0, Math.sqrt(d2) - FIT_SPREAD);
+      const share = push * Math.exp(-(d * d) / (2 * FIT_SPREAD * FIT_SPREAD));
+      outward = Math.max(outward, share);
+      inward = Math.min(inward, share);
     }
-    return out;
-  };
-  for (let pass = 0; pass < 2; pass++) {
-    value = blur(value);
-    weight = blur(weight);
+    let move = outward + inward;
+    if (!move) continue;
+    const toEdge = Math.sqrt(Math.min(...edge.map((p) => p.distanceToSquared(v))));
+    move *= Math.min(1, Math.max(0, (toEdge - FIT_EDGE[0]) / (FIT_EDGE[1] - FIT_EDGE[0])));
+    const r = v.distanceTo(center);
+    if (r > 0) v.sub(center).multiplyScalar((r + move) / r).add(center);
+    v.toArray(out, i);
   }
-  // Inside the face's cells the mean difference, fading to 0 over a cell or two beyond them.
-  return value.map((v, i) => Math.min(FIT_LIMITS[1], Math.max(FIT_LIMITS[0], (v / (weight[i]! + 0.2)) * 1.2)));
-}
-
-function sampleField(field: Float32Array, row: number, column: number) {
-  const r0 = Math.floor(row), c0 = Math.floor(column), fr = row - r0, fc = column - c0;
-  const at = (r: number, c: number) => field[Math.min(FIELD_ROWS - 1, Math.max(0, r)) * FIELD_COLUMNS + (((c % FIELD_COLUMNS) + FIELD_COLUMNS) % FIELD_COLUMNS)]!;
-  return (at(r0, c0) * (1 - fc) + at(r0, c0 + 1) * fc) * (1 - fr) + (at(r0 + 1, c0) * (1 - fc) + at(r0 + 1, c0 + 1) * fc) * fr;
-}
-
-/**
- * The donor's Hair mesh fitted to the role's face: each vertex moves along its direction from the head's centre by
- * how much farther the role's face reaches there than the donor's (faceFitField), so temples and brow stay under the
- * hair. `only` limits each face's outline to some vertices: the face's own skin island, not the ears, which differ by
- * a few millimetres in place and would push the hair cap off the head around them. Positions only (bones and bind
- * poses stay: the moves are millimetres).
- */
-export function fitHairToFace(
-  hair: NativeMesh,
-  roleFace: NativeMesh,
-  donorFace: NativeMesh,
-  only: { role?: Uint8Array | null; donor?: Uint8Array | null } = {}
-): NativeMesh {
-  const toHead = headSpace(hair);
-  const extents = headExtents(donorFace);
-  if (!toHead || !hair.positions || !extents) return hair;
-  const frame = headFrame(extents);
-  const field = faceFitField(faceOutline(roleFace, frame, only.role), faceOutline(donorFace, frame, only.donor));
-  const fromHead = toHead.clone().invert();
-  const positions = new Float32Array(hair.positions.length);
-  const v = new THREE.Vector3(), offset = new THREE.Vector3();
-  for (let i = 0; i + 2 < positions.length; i += 3) {
-    v.set(hair.positions[i]!, hair.positions[i + 1]!, hair.positions[i + 2]!).applyMatrix4(toHead);
-    const { row, column, r } = direction(frame, v, offset);
-    if (r > 0) v.addScaledVector(offset, sampleField(field, row, column) / r);
-    v.applyMatrix4(fromHead);
-    positions[i] = v.x; positions[i + 1] = v.y; positions[i + 2] = v.z;
-  }
-  return { ...hair, positions };
+  return out;
 }
 
 // The skin's material: mtl_chr_00 (not the eye, highlight, brow or lash materials, mtl_chr_eye_00 and so on).
@@ -591,25 +551,145 @@ function faceIslandVertices(face: NativeMesh, skinKeys: Set<string>) {
   return only;
 }
 
-// The role's Face mesh with its outer skin edge moved onto the donor Face mesh's (faceConform.ts), in the donor
-// face's head frame; the role's own mesh when either has no Head bone or skin.
-function conformToDonor(face: NativeMesh, donorFace: NativeMesh, skinKeys: Set<string>, donorSkinKeys: Set<string>): NativeMesh {
-  const toHead = headSpace(face);
+// The ears lie on the same small patch of every character's head atlas (uv0; 2026-12-29).
+const EAR_PATCH = { u: [0.19, 0.28], v: [0.87, 1] } as const;
+
+function earVertices(face: NativeMesh, skinKeys: Set<string>) {
+  const ears = new Uint8Array(face.uv0.length / 2);
+  for (const submesh of face.submeshes) {
+    if (!skinKeys.has(submesh.materialKey)) continue;
+    for (const k of Array.from(submesh.indices)) {
+      const u = face.uv0[k * 2]!, v = face.uv0[k * 2 + 1]!;
+      if (u >= EAR_PATCH.u[0] && u <= EAR_PATCH.u[1] && v >= EAR_PATCH.v[0] && v <= EAR_PATCH.v[1]) ears[k] = 1;
+    }
+  }
+  return ears;
+}
+
+// A mesh's Head-space positions back in its own space.
+function fromHeadPositions(mesh: NativeMesh, positions: Float32Array) {
+  const fromHead = headSpace(mesh)!.invert();
+  const out = new Float32Array(positions.length);
+  const v = new THREE.Vector3();
+  for (let i = 0; i + 2 < out.length; i += 3) v.fromArray(positions, i).applyMatrix4(fromHead).toArray(out, i);
+  return out;
+}
+
+/**
+ * The role's Face mesh with the skin of the donor's that it does not cover (faceConform.ts) added to its own skin
+ * material: every character's face lies alike on its atlas (2026-12-29), so the added skin's own UVs find the role's
+ * skin there; the donor's ears (`ears`) take the place of the role's in the same way. Vertex data the role's mesh has
+ * and the donor's lacks is 0; bones go by path (Head when the role's face lists none such); the blend shapes do not move
+ * it.
+ */
+function withDonorSkin(face: NativeMesh, donorFace: NativeMesh, skinKeys: Set<string>, filler: { positions: Float32Array; triangles: number[]; ears: number[]; around: number[] }): NativeMesh {
+  const target = face.submeshes.filter((s) => skinKeys.has(s.materialKey)).sort((a, b) => b.indices.length - a.indices.length)[0];
+  if (!target) return face;
+  const used = [...new Set([...filler.triangles, ...filler.ears])];
+  const base = face.uv0.length / 2;
+  const added = new Map(used.map((i, k) => [i, base + k]));
+  // Both sides are skin: between the two faces' surfaces a strip can stand so that its back shows. The back's normals
+  // point its way, or its outline would cover the front. An ear is closed, as on the donor; the role's own skin around
+  // it (`around`) can stand off the donor's lobe and gets a back too.
+  const front = [...filler.triangles, ...filler.ears].map((i) => added.get(i)!);
+  const rim = [...new Set(filler.around)];
+  const rimBack = new Map(rim.map((i, k) => [i, base + used.length * 2 + k]));
+  const back = [...filler.triangles.map((i) => added.get(i)! + used.length), ...filler.around.map((i) => rimBack.get(i)!)].reverse();
+  const turn = headSpace(face)!.invert().multiply(headSpace(donorFace)!);
+  const v = new THREE.Vector3();
+  const positions = fromHeadPositions(face, filler.positions);
+  const bones = (donorFace.bonePaths ?? []).map((path) => {
+    const own = (face.bonePaths ?? []).indexOf(path);
+    return own >= 0 ? own : (face.bonePaths ?? []).findIndex((p) => p === "Head" || p.endsWith("/Head"));
+  });
+  const grown: Record<string, unknown> = {};
+  const count = donorFace.uv0.length / 2;
+  for (const name of ["positions", "normals", "tangents", "uv0", "uv1", "uv2", "colors", "skinIndices", "skinWeights"] as const) {
+    const own = (face as Record<string, unknown>)[name] as Float32Array | Uint16Array | undefined;
+    if (!own?.length) continue;
+    const size = own.length / base;
+    const source = name === "positions" ? positions : ((donorFace as Record<string, unknown>)[name] as ArrayLike<number> | undefined);
+    const out = new (own.constructor as Float32ArrayConstructor)(own.length + (used.length * 2 + rim.length) * size);
+    out.set(own);
+    const turned = name === "normals" || name === "tangents";
+    rim.forEach((i, k) => {
+      const at = own.length + (used.length * 2 + k) * size;
+      for (let c = 0; c < size; c++) out[at + c] = turned && c < 3 ? -own[i * size + c]! : own[i * size + c]!;
+    });
+    if (source && source.length === count * size) {
+      [...used, ...used].forEach((i, k) => {
+        const at = own.length + k * size;
+        for (let c = 0; c < size; c++) out[at + c] = name === "skinIndices" ? bones[source[i * size + c]!] ?? 0 : source[i * size + c]!;
+        if (!turned) return;
+        v.fromArray(out, at).transformDirection(turn);
+        if (k >= used.length) v.negate();
+        v.toArray(out, at);
+      });
+    }
+    grown[name] = out;
+  }
+  let start = 0;
+  const submeshes = face.submeshes.map((sub) => {
+    const indices = sub !== target ? sub.indices
+      : Uint32Array.from([...Array.from(sub.indices), ...front, ...back]);
+    const placed = { ...sub, indices, start, count: indices.length };
+    start += indices.length;
+    return placed;
+  });
+  return { ...face, ...grown, submeshes };
+}
+
+// A list of vertex indices by triangle, and a key per triangle.
+const eachTriangle = (triangles: ArrayLike<number>) =>
+  Array.from({ length: Math.floor(triangles.length / 3) }, (_, t) => [triangles[t * 3]!, triangles[t * 3 + 1]!, triangles[t * 3 + 2]!]);
+const triangleKeys = (triangles: ArrayLike<number>) => eachTriangle(triangles).map((t) => t.join());
+
+/**
+ * The role's Face mesh joined to the donor's Hair mesh as the donor's own face is: its outer skin edge on the donor's,
+ * the donor's ears, the skin it lacks filled in with the donor's; the hair follows the role's face where the two lie apart. All as
+ * they are when either face has no Head bone or skin.
+ */
+function joinFaceAndHair(face: NativeMesh, donorFace: NativeMesh, skinKeys: Set<string>, donorSkinKeys: Set<string>) {
+  const apart = { face, fitted: (mesh: NativeMesh) => mesh };
   const positions = headPositions(face), donorPositions = headPositions(donorFace);
   const extents = headExtents(donorFace);
-  if (!toHead || !positions || !donorPositions || !extents) return face;
+  if (!positions || !donorPositions || !extents) return apart;
   const triangles = (mesh: NativeMesh, keys: Set<string>) => mesh.submeshes.filter((s) => keys.has(s.materialKey)).flatMap((s) => Array.from(s.indices));
-  const skin = triangles(face, skinKeys), donorSkin = triangles(donorFace, donorSkinKeys);
-  if (!skin.length || !donorSkin.length) return face;
-  const conformed = conformFaceEdge(positions, { positions, triangles: skin }, { positions: donorPositions, triangles: donorSkin }, headFrame(extents));
-  const fromHead = toHead.clone().invert();
-  const out = new Float32Array(conformed.length);
-  const v = new THREE.Vector3();
-  for (let i = 0; i + 2 < out.length; i += 3) {
-    v.set(conformed[i]!, conformed[i + 1]!, conformed[i + 2]!).applyMatrix4(fromHead);
-    out[i] = v.x; out[i + 1] = v.y; out[i + 2] = v.z;
-  }
-  return { ...face, positions: out };
+  const skin = triangles(face, skinKeys);
+  const donorSkin: HeadSkin = { positions: donorPositions, triangles: triangles(donorFace, donorSkinKeys) };
+  if (!skin.length || !donorSkin.triangles.length) return apart;
+  const frame = headFrame(extents);
+  const only = faceIslandVertices(face, skinKeys);
+  const ears = { face: earVertices(face, skinKeys), donor: earVertices(donorFace, donorSkinKeys) };
+  const moved = conformFaceEdge(positions, { positions, triangles: skin }, donorSkin, frame, {
+    face: { island: only, ears: ears.face },
+    donor: { island: faceIslandVertices(donorFace, donorSkinKeys), ears: ears.donor },
+  });
+  // The hair is cut out around the donor's ears, whose outline no other ear has: they replace the role's.
+  const donorEars = splitEars(donorSkin, ears.donor, frame);
+  const ownSkin = { positions: moved, triangles: unturnedTriangles(positions, moved, skin) };
+  const ownEars = donorEars.ears.length ? splitEars(ownSkin, ears.face, frame) : null;
+  const own = ownEars?.others ?? ownSkin.triangles;
+  const conformed: HeadSkin = { positions: moved, triangles: own };
+  const kept = new Set(triangleKeys(own));
+  const submeshes = face.submeshes.map((s) => {
+    if (!skinKeys.has(s.materialKey)) return s;
+    const keys = triangleKeys(s.indices);
+    return { ...s, indices: Uint32Array.from(s.indices).filter((_, k) => kept.has(keys[Math.floor(k / 3)]!)) };
+  });
+  // The donor's skin around its ears comes with them, under the role's: it closes the joint.
+  const lacking = uncoveredSkin(conformed, donorSkin, { positions, triangles: skin });
+  for (const i of [...donorEars.ears, ...donorEars.joint]) for (let c = i * 3; c < i * 3 + 3; c++) lacking.positions[c] = donorPositions[c]!;
+  const earKeys = new Set(triangleKeys(donorEars.ears));
+  const filled = new Map([...eachTriangle(lacking.triangles), ...eachTriangle(donorEars.around)].map((t) => [t.join(), t]));
+  const filler = { positions: lacking.positions, triangles: [...filled].flatMap(([key, t]) => (earKeys.has(key) ? [] : t)), ears: donorEars.ears, around: ownEars?.around ?? [] };
+  return {
+    face: withDonorSkin({ ...face, submeshes, positions: fromHeadPositions(face, moved) }, donorFace, skinKeys, filler),
+    fitted: (mesh: NativeMesh): NativeMesh => {
+      const hair = headPositions(mesh);
+      return hair ? { ...mesh, positions: fromHeadPositions(mesh, fitHairToFace(hair, conformed, donorSkin, frame.center, only)) } : mesh;
+    },
+  };
 }
 
 // A mesh's vertices in Head space.
@@ -720,15 +800,29 @@ export async function buildBorrowedHairPackage(
     donor: { face: faceOf(donorPart), keys: skinKeysOf(donorPart) },
     role: { face: faceOf(palettePart), keys: skinKeysOf(palettePart) },
   };
+  const valueOf = async (hair: HairMeshes) => (hair.uris[VALUE] ? readAtlas(hair.uris[VALUE]) : null);
+  const readingValue = valueOf(donor), paletteValue = valueOf(palette);
+  // The ornaments are found once, on the colour atlas, for both textures: while the role's colours are looked up.
+  const findOrnaments = async () => {
+    const atlas = await readAtlas(donor.uris._MainTex ?? donor.uris._ShadowTex!);
+    // Copies of what it needs: the mesh's arrays may be views of a whole bundle.
+    const shapes = donor.meshes.map(({ positions, uv0, submeshes }) => ({
+      positions: positions && Float32Array.from(positions), uv0: uv0.slice(), submeshes: submeshes.map(({ indices }) => ({ indices: Uint32Array.from(indices) })),
+    }));
+    return await hairWork("findHairOrnaments", atlas, await readingValue, shapes);
+  };
+  let ornaments: Promise<HairParts> | null = RECOLORED.some((name) => donor.uris[name] && palette.uris[name]) ? findOrnaments() : null;
+  ornaments?.catch(() => { ornaments = null; });
+  const partsOf = () => ornaments ??= findOrnaments();
   // Use the same spatial layout for colour and shadow. Each atlas supplies its own tone curves.
-  const palettes = await Promise.all(RECOLORED.map(async name => {
+  const [donorValue, ...palettes] = await Promise.all([readingValue, ...RECOLORED.map(async name => {
     const from = donor.uris[name], reference = palette.uris[name];
     if (!reference) return null;
     const image = await readAtlas(reference);
-    return { name, from, image, samples: samplePalette(image, palette, faceSkins.role.face) };
-  }));
+    return { name, from, image, samples: await samplePalette(image, await paletteValue, palette, faceSkins.role.face) };
+  })]);
   const main = palettes[0]?.from ? palettes[0].samples : null;
-  const split = palettes.every(p => !p || (p.samples?.left && p.samples.right))
+  const split = palettes.every(p => !p || (p.samples.left && p.samples.right))
     && main?.left && main.right && Math.abs(main.left.main.L - main.right.main.L) > 24
     && donor.meshes.length === 1 && donor.meshes[0]!.meshName === "Hair"
     ? splitHair(donor.meshes[0]!, faceSkins.donor.face) : null;
@@ -743,7 +837,7 @@ export async function buildBorrowedHairPackage(
     // Both sides of a split hair come out of one pass, made when the first of them is drawn.
     let made: ReturnType<typeof recoloredTextures> | null = null;
     const side = (index: number) => async () => {
-      made ??= recoloredTextures(from, donor, palette, faceSkins, image, samples, split, gradient);
+      made ??= recoloredTextures(from, donor, faceSkins, image, samples, donorValue, split, gradient, partsOf);
       try {
         return (await made)[index]!;
       } catch (error) {
@@ -812,20 +906,13 @@ export async function buildBorrowedHairPackage(
   const roleSkinKeys = new Set(roleFaceSlots.filter(isSkinMaterial).map((slot) => slot.materialKey));
   const donorSkinKeys = new Set(((donorPart as { materialSlots?: MaterialSlot[] }).materialSlots ?? [])
     .filter((slot) => slot.meshName === "Face" && isSkinMaterial(slot)).map((slot) => slot.materialKey));
-  // The role's Face mesh with its outer skin edge on the donor face's, as the hair was made to cover (faceConform.ts).
-  for (let k = 0; k < faceMeshes.length; k++) {
-    const mesh = faceMeshes[k]!;
-    if (mesh.meshName === "Face" && donorFace) faceMeshes[k] = { ...mesh, ...conformToDonor(mesh, donorFace, roleSkinKeys, donorSkinKeys) } as typeof mesh;
-  }
-  const roleFace = faceMeshes.find((mesh) => mesh.meshName === "Face");
+  const faceIndex = faceMeshes.findIndex((mesh) => mesh.meshName === "Face");
+  const joined = faceIndex >= 0 && donorFace ? joinFaceAndHair(faceMeshes[faceIndex]!, donorFace, roleSkinKeys, donorSkinKeys) : null;
+  if (joined) faceMeshes[faceIndex] = joined.face as (typeof faceMeshes)[number];
+  const roleFace = joined?.face ?? faceMeshes[faceIndex];
   const hairMeshList = donorMeshes
     .filter((mesh) => !isFace(mesh.meshName))
-    .map((mesh) => (roleFace && donorFace
-      ? fitHairToFace(mesh, roleFace, donorFace, {
-        role: faceIslandVertices(roleFace, roleSkinKeys),
-        donor: faceIslandVertices(donorFace, donorSkinKeys),
-      })
-      : mesh));
+    .map((mesh) => joined?.fitted(mesh) ?? mesh);
   if (split) {
     const index = hairMeshList.findIndex(mesh => isHair(mesh.meshName));
     hairMeshList[index] = { ...hairMeshList[index]!, submeshes: split };

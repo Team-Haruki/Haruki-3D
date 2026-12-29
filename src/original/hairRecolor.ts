@@ -1,11 +1,11 @@
 // Experimental: recolours one hairstyle's texture region with another hair's colours. A character's head atlas (face,
 // hair, brows and lashes in one 1024 x 1024 texture set) has its hair hand-painted per hairstyle on that hairstyle's
-// UV islands, so colours, not a texture, carry over. A hair texture is painted in two flat tones, a darker one (the
-// under layer and shade bands) and the main one, with a highlight above: each hair's tones are found by a two-way split
-// of its lightness (hairTones), and every texel of the borrowed hair's atlas copy maps piecewise-linearly from its tones
-// onto the wearer's in Lab: lightness follows the curve (strand shading and line work stay), colour comes from the wearer's
-// palette at the strand's position. A gradient or two-tone borrowed hair (two hue groups, borrowedHairTones) maps each hue group from its
-// own tones, so the donor's gradient is removed before applying the wearer's.
+// UV islands, so colours, not a texture, carry over. A hair is painted in two flat tones, a darker one (the under layer
+// and shade bands) and the main one, with strand lines and highlights on them. The value texture (_ValueTex, blue)
+// tells the two apart: 0 on the darker tone, 0.5 on the main one, with hardly anything between (26 default hairs,
+// 2026-12-29). So the hair's own flat colours are known per texel, its dyes included (hairBases): a gradient, a
+// streak, a second half, a painted ribbon. Each texel's lightness relative to them moves onto the wearer's two tones
+// (hairTones); the colour comes from the wearer's alone.
 
 export type RgbaPixels = { width: number; height: number; data: Uint8Array };
 
@@ -40,27 +40,29 @@ export function labToSrgb(L: number, a: number, b: number, out: Uint8Array, at: 
   out[at + 2] = enc(0.0557 * x - 0.204 * y + 1.057 * z);
 }
 
-/**
- * The texels a mesh's triangles cover in UV space (uv0, v = 0 at the first row as the texture stores it), as a mask
- * the size of the texture. `indices` are triangle vertex indices.
- */
+/** Visits the texels the triangle of the vertices a, b, c covers in UV space (v = 0 at the first row, as stored). */
+export function eachUvTexel(width: number, height: number, uv: ArrayLike<number>, a: number, b: number, c: number, visit: (texel: number) => void) {
+  const ax = uv[a * 2]! * width, ay = uv[a * 2 + 1]! * height;
+  const bx = uv[b * 2]! * width, by = uv[b * 2 + 1]! * height;
+  const cx = uv[c * 2]! * width, cy = uv[c * 2 + 1]! * height;
+  const area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+  if (area === 0) return;
+  const x0 = Math.max(0, Math.floor(Math.min(ax, bx, cx))), x1 = Math.min(width - 1, Math.ceil(Math.max(ax, bx, cx)));
+  const y0 = Math.max(0, Math.floor(Math.min(ay, by, cy))), y1 = Math.min(height - 1, Math.ceil(Math.max(ay, by, cy)));
+  for (let y = y0; y <= y1; y++) {
+    for (let x = x0; x <= x1; x++) {
+      const px = x + 0.5, py = y + 0.5;
+      const w0 = ((bx - px) * (cy - py) - (by - py) * (cx - px)) / area;
+      const w1 = ((cx - px) * (ay - py) - (cy - py) * (ax - px)) / area;
+      if (w0 >= 0 && w1 >= 0 && w0 + w1 <= 1) visit(y * width + x);
+    }
+  }
+}
+
+/** The texels a mesh's triangles cover in UV space, as a mask the size of the texture. `indices` are vertex indices. */
 export function rasterizeUvMask(width: number, height: number, uv: Float32Array, indices: ArrayLike<number>, mask = new Uint8Array(width * height)) {
   for (let t = 0; t + 2 < indices.length; t += 3) {
-    const ax = uv[indices[t]! * 2]! * width, ay = uv[indices[t]! * 2 + 1]! * height;
-    const bx = uv[indices[t + 1]! * 2]! * width, by = uv[indices[t + 1]! * 2 + 1]! * height;
-    const cx = uv[indices[t + 2]! * 2]! * width, cy = uv[indices[t + 2]! * 2 + 1]! * height;
-    const area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
-    if (area === 0) continue;
-    const x0 = Math.max(0, Math.floor(Math.min(ax, bx, cx))), x1 = Math.min(width - 1, Math.ceil(Math.max(ax, bx, cx)));
-    const y0 = Math.max(0, Math.floor(Math.min(ay, by, cy))), y1 = Math.min(height - 1, Math.ceil(Math.max(ay, by, cy)));
-    for (let y = y0; y <= y1; y++) {
-      for (let x = x0; x <= x1; x++) {
-        const px = x + 0.5, py = y + 0.5;
-        const w0 = ((bx - px) * (cy - py) - (by - py) * (cx - px)) / area;
-        const w1 = ((cx - px) * (ay - py) - (cy - py) * (ax - px)) / area;
-        if (w0 >= 0 && w1 >= 0 && w0 + w1 <= 1) mask[y * width + x] = 1;
-      }
-    }
+    eachUvTexel(width, height, uv, indices[t]!, indices[t + 1]!, indices[t + 2]!, (i) => { mask[i] = 1; });
   }
   return mask;
 }
@@ -69,15 +71,57 @@ export type HairTone = { L: number; a: number; b: number };
 /** A hair texture's tones: the darker tone, the main tone and the highlight, in Lab. */
 export type HairTones = { dark: HairTone; main: HairTone; high: HairTone };
 
+// Colours come again and again on painted hair: the last one of each of these many slots is kept.
+const LAB_SLOTS = 1 << 14;
+
+// The Lab colour of a texel, written at `at`.
+function labReader({ data }: RgbaPixels) {
+  const keys = new Int32Array(LAB_SLOTS).fill(-1), known = new Float32Array(LAB_SLOTS * 3);
+  return (i: number, out: Float32Array, at: number) => {
+    const r = data[i * 4]!, g = data[i * 4 + 1]!, b = data[i * 4 + 2]!, key = (r << 16) | (g << 8) | b;
+    const slot = (Math.imul(key, 0x9e3779b1) >>> 18) * 3;
+    if (keys[slot / 3] !== key) {
+      keys[slot / 3] = key;
+      srgbToLab(r, g, b, known, slot);
+    }
+    out[at] = known[slot]!; out[at + 1] = known[slot + 1]!; out[at + 2] = known[slot + 2]!;
+  };
+}
+
 function labPixels(image: RgbaPixels, mask: Uint8Array) {
   let n = 0;
   for (let i = 0; i < mask.length; i++) if (mask[i]) n++;
   const lab = new Float32Array(n * 3);
+  const read = labReader(image);
   let k = 0;
-  for (let i = 0; i < mask.length; i++) {
-    if (mask[i]) srgbToLab(image.data[i * 4]!, image.data[i * 4 + 1]!, image.data[i * 4 + 2]!, lab, 3 * k++);
-  }
+  for (let i = 0; i < mask.length; i++) if (mask[i]) read(i, lab, 3 * k++);
   return lab;
+}
+
+/** A texel's painted tone: none (not hair), the darker tone or the main one. */
+export const HAIR_TONE = { none: 0, dark: 1, main: 2 } as const;
+
+// The value texture's blue from which a texel is the main tone's (0 and 128 are painted), and from which it is skin's.
+const MAIN_VALUE = 64;
+const SKIN_VALUE = 192;
+
+/**
+ * The masked texels' tones after the value texture. Without one (null, or not of the image's size) they are split in
+ * two by lightness.
+ */
+export function hairClasses(image: RgbaPixels, mask: Uint8Array, value: RgbaPixels | null): Uint8Array {
+  const classes = new Uint8Array(mask.length);
+  if (value && value.width === image.width && value.height === image.height) {
+    for (let i = 0; i < mask.length; i++) {
+      const v = value.data[i * 4 + 2]!;
+      if (mask[i] && v < SKIN_VALUE) classes[i] = v < MAIN_VALUE ? HAIR_TONE.dark : HAIR_TONE.main;
+    }
+    if (classes.includes(HAIR_TONE.main)) return classes;
+  }
+  const lab = labPixels(image, mask);
+  const split = lab.length ? toneSplit(lab) : 0;
+  for (let i = 0, k = 0; i < mask.length; i++) if (mask[i]) classes[i] = lab[3 * k++]! < split ? HAIR_TONE.dark : HAIR_TONE.main;
+  return classes;
 }
 
 /** The lightness splitting the texels into the darker and the main tone (two-means on lightness). */
@@ -102,158 +146,209 @@ function toneSplit(lab: Float32Array) {
   return split;
 }
 
-/** The tone at lightness percentile `p` of the texels `take` picks: its lightness, and the mean colour around it. */
-function toneAt(lab: Float32Array, take: (L: number) => boolean, p: number): HairTone {
-  const samples = new Float32Array(lab.length / 3);
-  let count = 0;
-  for (let i = 0; i < lab.length; i += 3) if (take(lab[i]!)) samples[count++] = lab[i]!;
-  const values = samples.subarray(0, count);
-  if (values.length === 0) throw new Error("a hair tone covers no texel");
-  values.sort();
-  const L = values[Math.min(values.length - 1, Math.floor((p / 100) * values.length))]!;
-  for (const band of [2, Infinity]) {
-    let a = 0, b = 0, c = 0;
-    for (let i = 0; i < lab.length; i += 3) {
-      if (take(lab[i]!) && Math.abs(lab[i]! - L) <= band) { a += lab[i + 1]!; b += lab[i + 2]!; c++; }
-    }
-    if (c) return { L, a: a / c, b: b / c };
-  }
-  throw new Error("unreachable");
-}
+// The colour painted most: the fullest cell of a Lab histogram with its neighbours, then the mean of what lies near it.
+const CELL = 4;
+const FLAT_RADIUS = 5;
 
-function tonesOf(lab: Float32Array): HairTones {
-  const split = toneSplit(lab);
-  // A small palette region may be a single flat fill.
-  if (!lab.some((v, i) => i % 3 === 0 && v < split)) {
-    const main = toneAt(lab, () => true, 50);
-    return { dark: main, main, high: main };
-  }
-  return {
-    dark: toneAt(lab, (L) => L < split, 50),
-    main: toneAt(lab, (L) => L >= split, 50),
-    high: toneAt(lab, (L) => L >= split, 99),
-  };
-}
-
-/**
- * A hair texture's tones over its masked texels. Texels far from the main tone's colour (painted accessories, small
- * streaks) are left out when at least half the texels remain.
- */
-export function hairTones(image: RgbaPixels, mask: Uint8Array): HairTones {
-  let lab = labPixels(image, mask);
-  if (lab.length === 0) throw new Error("the hair covers no texel");
-  const split = toneSplit(lab);
-  const main = toneAt(lab, (L) => L >= split, 50);
-  const kept = new Uint32Array(lab.length / 3);
-  let count = 0;
+function flatTone(lab: Float32Array): HairTone | null {
+  if (!lab.length) return null;
+  const cells = new Map<number, number>();
+  const cell = (L: number, a: number, b: number) => (L + 8) * 65536 + (a + 128) * 256 + b + 128;
+  const at = (i: number) => [Math.round(lab[i]! / CELL), Math.round(lab[i + 1]! / CELL), Math.round(lab[i + 2]! / CELL)] as const;
   for (let i = 0; i < lab.length; i += 3) {
-    const a = lab[i + 1]!, b = lab[i + 2]!;
-    if (Math.hypot(a, b) <= 12 || Math.hypot(a - main.a, b - main.b) <= 35) kept[count++] = i;
+    const k = cell(...at(i));
+    cells.set(k, (cells.get(k) ?? 0) + 1);
   }
-  if (count >= kept.length * 0.5 && count < kept.length) {
-    for (let j = 0; j < count; j++) {
-      const i = kept[j]!;
-      lab[3 * j] = lab[i]!; lab[3 * j + 1] = lab[i + 1]!; lab[3 * j + 2] = lab[i + 2]!;
+  let best = -1, centre = { L: 0, a: 0, b: 0 };
+  for (const k of cells.keys()) {
+    const L = Math.floor(k / 65536) - 8, a = Math.floor((k % 65536) / 256) - 128, b = (k % 256) - 128;
+    let n = 0;
+    for (let x = -1; x <= 1; x++) for (let y = -1; y <= 1; y++) for (let z = -1; z <= 1; z++) n += cells.get(cell(L + x, a + y, b + z)) ?? 0;
+    n += cells.get(k)!;
+    if (n > best) { best = n; centre = { L: L * CELL, a: a * CELL, b: b * CELL }; }
+  }
+  for (let step = 0; step < 8; step++) {
+    let L = 0, a = 0, b = 0, n = 0;
+    for (let i = 0; i < lab.length; i += 3) {
+      if (distance(lab[i]! - centre.L, lab[i + 1]! - centre.a, lab[i + 2]! - centre.b) > FLAT_RADIUS) continue;
+      L += lab[i]!; a += lab[i + 1]!; b += lab[i + 2]!; n++;
     }
-    lab = lab.subarray(0, count * 3);
+    if (!n) break;
+    const moved = distance(L / n - centre.L, a / n - centre.a, b / n - centre.b);
+    centre = { L: L / n, a: a / n, b: b / n };
+    if (moved < 0.02) break;
   }
-  return tonesOf(lab);
+  return centre;
 }
 
-/** A borrowed hair's tones per hue group: one group, or two (a gradient or two-tone hair) with their mean colours. */
-export type BorrowedHairTones = { groups: { a: number; b: number; tones: HairTones }[]; sigma: number };
+// Highlights: the main tone's texels of about its hue, the lightness few of them pass.
+const HIGH_HUE = 16;
+const HIGH_SHARE = 0.97;
 
-// Two groups when the smaller holds at least this share of the hair and their mean colours are this far apart (Lab).
-const HUE_GROUP_SHARE = 0.12;
-const HUE_GROUP_DISTANCE = 12;
+/** A hair's two flat tones (the colours painted most on each) and its highlight, or null when it has no texel. */
+export function hairTones(image: RgbaPixels, classes: Uint8Array): HairTones | null {
+  const of = (tone: number) => labPixels(image, classes.map((c) => (c === tone ? 1 : 0)));
+  const mainLab = of(HAIR_TONE.main);
+  const painted = { main: flatTone(mainLab), dark: flatTone(of(HAIR_TONE.dark)) };
+  const main = painted.main ?? painted.dark, dark = painted.dark ?? painted.main;
+  if (!main || !dark) return null;
+  const ofHue = (i: number) => mainLab[i]! >= main.L && distance(mainLab[i + 1]! - main.a, mainLab[i + 2]! - main.b) <= HIGH_HUE;
+  let above = 0;
+  const lights = new Float32Array(mainLab.length / 3);
+  for (let i = 0; i < mainLab.length; i += 3) if (ofHue(i)) lights[above++] = mainLab[i]!;
+  if (!above) return { dark, main, high: main };
+  const least = lights.subarray(0, above).sort()[Math.min(above - 1, Math.floor(above * HIGH_SHARE))]!;
+  const high = { L: 0, a: 0, b: 0 };
+  let n = 0;
+  for (let i = 0; i < mainLab.length; i += 3) {
+    if (mainLab[i]! < least || !ofHue(i)) continue;
+    high.L += mainLab[i]!; high.a += mainLab[i + 1]!; high.b += mainLab[i + 2]!; n++;
+  }
+  return { dark, main, high: { L: high.L / n, a: high.a / n, b: high.b / n } };
+}
 
 /**
- * The borrowed hair's tones over its masked texels, split into two hue groups (two-means on colour, started along its
- * widest colour spread) when it has two (Saki, Tsukasa, Akito, Kanade, Toya, An and Mizuki measured so, 2026-11-14).
+ * The lightness of a hair's own two flat tones under every texel of its atlas: one pair for the whole hair, or, on a
+ * hair with dyes of its own, one per texel.
  */
-export function borrowedHairTones(image: RgbaPixels, mask: Uint8Array): BorrowedHairTones {
-  const lab = labPixels(image, mask);
-  const n = lab.length / 3;
-  if (n === 0) throw new Error("the hair covers no texel");
-  let ma = 0, mb = 0;
-  for (let i = 0; i < n; i++) { ma += lab[i * 3 + 1]!; mb += lab[i * 3 + 2]!; }
-  ma /= n; mb /= n;
-  let saa = 0, sab = 0, sbb = 0;
-  for (let i = 0; i < n; i++) {
-    const da = lab[i * 3 + 1]! - ma, db = lab[i * 3 + 2]! - mb;
-    saa += da * da; sab += da * db; sbb += db * db;
-  }
-  // The covariance's principal direction.
-  const angle = 0.5 * Math.atan2(2 * sab, saa - sbb);
-  const ux = Math.cos(angle), uy = Math.sin(angle);
-  const projection = new Float32Array(n);
-  for (let i = 0; i < n; i++) projection[i] = (lab[i * 3 + 1]! - ma) * ux + (lab[i * 3 + 2]! - mb) * uy;
-  const sorted = projection.slice().sort();
-  const low = sorted[Math.floor(n * 0.2)]!, high = sorted[Math.floor(n * 0.8)]!;
-  const centers = [[0, 0], [0, 0]] as [number, number][];
-  const assign = new Uint8Array(n);
-  for (let i = 0; i < n; i++) assign[i] = projection[i]! >= (low + high) / 2 ? 1 : 0;
-  for (let step = 0; step < 30; step++) {
-    const sum = [[0, 0, 0], [0, 0, 0]];
-    for (let i = 0; i < n; i++) {
-      const g = sum[assign[i]!]!;
-      g[0]! += lab[i * 3 + 1]!; g[1]! += lab[i * 3 + 2]!; g[2]!++;
+export type HairBases = { tones: HairTones; dark: Float32Array | null; main: Float32Array | null };
+
+// A flat colour this far (Lab, lightness at half weight) from the tone's own is another dye from the second on; what
+// lies nearer (a soft highlight, a deeper shade) stays as painted.
+const DYE = [6, 14] as const;
+// A hair has dyes when they cover this share of its flat texels.
+const DYE_SHARE = 0.01;
+// Neighbours two texels away differ by less than this on a flat area.
+const FLAT_STEP = 3;
+
+/** `near`: the texels that need one (all without it). */
+export function hairBases(image: RgbaPixels, classes: Uint8Array, near: Uint8Array | null = null): HairBases | null {
+  const tones = hairTones(image, classes);
+  if (!tones) return null;
+  const { width, height } = image;
+  const lab = new Float32Array(classes.length * 3), read = labReader(image);
+  for (let i = 0; i < classes.length; i++) if (classes[i]) read(i, lab, i * 3);
+  const around = [-2 * width - 2, -2 * width, -2 * width + 2, -2, 2, 2 * width - 2, 2 * width, 2 * width + 2];
+  const isFlat = (i: number, tone: number) => {
+    for (const d of around) {
+      if (classes[i + d] !== tone) return false;
+      for (let c = 0; c < 3; c++) if (Math.abs(lab[(i + d) * 3 + c]! - lab[i * 3 + c]!) >= FLAT_STEP) return false;
     }
-    for (const k of [0, 1]) if (sum[k]![2]) centers[k] = [sum[k]![0]! / sum[k]![2]!, sum[k]![1]! / sum[k]![2]!];
-    let changed = 0;
-    for (let i = 0; i < n; i++) {
-      const a = lab[i * 3 + 1]!, b = lab[i * 3 + 2]!;
-      const k = Math.hypot(a - centers[0]![0], b - centers[0]![1]) <= Math.hypot(a - centers[1]![0], b - centers[1]![1]) ? 0 : 1;
-      if (k !== assign[i]) { assign[i] = k; changed++; }
+    return true;
+  };
+  // Each tone's flat texels and their dye's lightness (the tone's own where the colour is its own).
+  let flat = 0, dyed = 0;
+  const find = (tone: number, own: HairTone) => {
+    const base = new Float32Array(classes.length).fill(Number.NaN);
+    for (let y = 2; y < height - 2; y++) for (let x = 2; x < width - 2; x++) {
+      const i = y * width + x;
+      if (classes[i] !== tone) continue;
+      if (!isFlat(i, tone)) continue;
+      const far = distance((lab[i * 3]! - own.L) / 2, lab[i * 3 + 1]! - own.a, lab[i * 3 + 2]! - own.b);
+      const s = Math.min(1, Math.max(0, (far - DYE[0]) / (DYE[1] - DYE[0])));
+      base[i] = lerp(own.L, lab[i * 3]!, s * s * (3 - 2 * s));
+      flat++;
+      if (s > 0.5) dyed++;
     }
-    if (!changed) break;
-  }
-  let ones = 0;
-  for (let i = 0; i < n; i++) ones += assign[i]!;
-  const share = Math.min(ones, n - ones) / n;
-  const distance = Math.hypot(centers[0]![0] - centers[1]![0], centers[0]![1] - centers[1]![1]);
-  if (share < HUE_GROUP_SHARE || distance < HUE_GROUP_DISTANCE) {
-    return { groups: [{ a: ma, b: mb, tones: tonesOf(lab) }], sigma: 1 };
-  }
-  const groups = [0, 1].map((k) => {
-    const subset = new Float32Array((k ? ones : n - ones) * 3);
-    let j = 0;
-    for (let i = 0; i < n; i++) if (assign[i] === k) {
-      subset[j++] = lab[i * 3]!; subset[j++] = lab[i * 3 + 1]!; subset[j++] = lab[i * 3 + 2]!;
-    }
-    return { a: centers[k]![0], b: centers[k]![1], tones: tonesOf(subset) };
-  });
-  return { groups, sigma: 0.3 * distance };
+    return base;
+  };
+  const dark = find(HAIR_TONE.dark, tones.dark), main = find(HAIR_TONE.main, tones.main);
+  if (dyed < flat * DYE_SHARE) return { tones, dark: null, main: null };
+  const steps = stepCosts(lab, width);
+  return { tones, dark: spread(dark, steps, width, tones.dark.L, near), main: spread(main, steps, width, tones.main.L, near) };
 }
 
+// Every texel without a value (NaN) takes the one it reaches with the least change of colour on the way (a shortest path
+// over the texels, each step costing 1 and the colour's difference): a thin strand of a dye goes with that dye's area,
+// not with the other dye it crosses.
+const STEP_MAX = 32;
+
+// What the step from each texel to the next one, and to the one below, costs.
+function stepCosts(lab: Float32Array, width: number) {
+  const n = lab.length / 3;
+  const cost = (i: number, j: number) => 1 + Math.min(STEP_MAX,
+    Math.round(distance(lab[i * 3]! - lab[j * 3]!, lab[i * 3 + 1]! - lab[j * 3 + 1]!, lab[i * 3 + 2]! - lab[j * 3 + 2]!)));
+  const right = new Uint8Array(n), down = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    if ((i + 1) % width) right[i] = cost(i, i + 1);
+    if (i + width < n) down[i] = cost(i, i + width);
+  }
+  return { right, down };
+}
+
+function spread(values: Float32Array, { right, down }: ReturnType<typeof stepCosts>, width: number, none: number, near: Uint8Array | null) {
+  const n = values.length, cost = new Uint32Array(n).fill(0xffffffff);
+  let left = 0, wanted = 0;
+  // Buckets of texels by cost modulo the largest step plus one.
+  const buckets: number[][] = Array.from({ length: STEP_MAX + 2 }, () => []);
+  for (let i = 0; i < n; i++) {
+    if (Number.isNaN(values[i]!)) {
+      if (!near || near[i]) wanted++;
+      continue;
+    }
+    cost[i] = 0;
+    // One amid others has nothing to give.
+    const x = i % width;
+    if ((x > 0 && Number.isNaN(values[i - 1]!)) || (x < width - 1 && Number.isNaN(values[i + 1]!))
+      || (i >= width && Number.isNaN(values[i - width]!)) || (i + width < n && Number.isNaN(values[i + width]!))) {
+      buckets[0]!.push(i);
+      left++;
+    }
+  }
+  if (!left) return wanted ? values.fill(none) : values;
+  let c = 0;
+  const reach = (i: number, j: number, step: number) => {
+    const next = c + step;
+    if (next >= cost[j]!) return;
+    cost[j] = next; values[j] = values[i]!;
+    buckets[next % buckets.length]!.push(j);
+    left++;
+  };
+  // Until every texel that needs a value has its last one.
+  for (; left > 0 && wanted > 0; c++) {
+    const bucket = buckets[c % buckets.length]!;
+    for (let k = 0; k < bucket.length; k++) {
+      const i = bucket[k]!;
+      left--;
+      if (cost[i] !== c) continue;
+      if (c && (!near || near[i])) wanted--;
+      const x = i % width;
+      if (x > 0) reach(i, i - 1, right[i - 1]!);
+      if (x < width - 1) reach(i, i + 1, right[i]!);
+      if (i >= width) reach(i, i - width, down[i - width]!);
+      if (i + width < n) reach(i, i + width, down[i]!);
+    }
+    bucket.length = 0;
+  }
+  return values;
+}
+
+// Math.hypot is several times slower, and this runs per texel.
+const distance = (x: number, y: number, z = 0) => Math.sqrt(x * x + y * y + z * z);
 const lerp = (x: number, y: number, t: number) => x + (y - x) * t;
 
-// How much the lightness curve may stretch the borrowed hair's tone steps: a hair whose highlight sits 3 above its main
-// tone, mapped onto one 13 above, would blow the texture's compression noise up into stripes.
-const MAX_SLOPE = 1.5;
+// The two tones lie at least this far apart in lightness, or noise would jump from one to the other.
+const MIN_STEP = 5;
+// What lies past the two tones (a line, a highlight) is stretched with the wearer's step between them, within these.
+const DETAIL_GAIN = [0.6, 1.25] as const;
+// The highlight's least distance from the main tone (a hair painted without one).
+const MIN_HIGH = 3;
 
-// The wearer's tone (L, a, b) for lightness t of a texel of the borrowed hair's tones `from`: the main tone lands on
-// the wearer's main tone, the darker tone and the highlight at the wearer's distances from it, stretched by at most
-// MAX_SLOPE.
-function mapTone(t: number, from: HairTones, to: HairTones, out: Float32Array) {
-  const ys = [to.dark, to.main, to.high];
-  const x = [from.dark.L, from.main.L, from.high.L];
-  x[0] = Math.min(x[0]!, x[1]! - 0.5);
-  x[2] = Math.max(x[2]!, x[1]! + 0.5);
-  const y = [
-    to.main.L - Math.min(Math.max(0.5, to.main.L - to.dark.L), (x[1]! - x[0]!) * MAX_SLOPE),
-    to.main.L,
-    to.main.L + Math.min(Math.max(0.5, to.high.L - to.main.L), (x[2]! - x[1]!) * MAX_SLOPE),
-  ];
-  if (t <= x[0]!) {
-    const darkSlope = Math.min(1.6, Math.max(0.4, (y[1]! - y[0]!) / (x[1]! - x[0]!)));
-    out[0] = y[0]! + (t - x[0]!) * darkSlope; out[1] = ys[0]!.a; out[2] = ys[0]!.b;
-  } else if (t >= x[2]!) {
-    out[0] = y[2]! + (t - x[2]!); out[1] = ys[2]!.a; out[2] = ys[2]!.b;
+// The wearer's tone for lightness L of a texel of a hair whose own flat tones there have lightness `dark` and `main`:
+// its flat areas become the wearer's flat colours, the edge between them runs smoothly (level at both ends, so the
+// texture's compression noise does not grow with the wearer's step), lines below and highlights above keep their distance.
+function mapTone(L: number, dark: number, main: number, to: HairTones, out: Float32Array) {
+  const step = Math.max(MIN_STEP, main - dark), low = main - step;
+  const gain = Math.min(DETAIL_GAIN[1], Math.max(DETAIL_GAIN[0], (to.main.L - to.dark.L) / step));
+  if (L <= low) {
+    out[0] = to.dark.L + (L - low) * gain; out[1] = to.dark.a; out[2] = to.dark.b;
+  } else if (L >= main) {
+    // No brighter than the wearer's own highlights: a thin strand of another dye would shine out.
+    const room = Math.max(MIN_HIGH, to.high.L - to.main.L), more = Math.min(room, (L - main) * gain), u = more / room;
+    out[0] = to.main.L + more; out[1] = lerp(to.main.a, to.high.a, u); out[2] = lerp(to.main.b, to.high.b, u);
   } else {
-    const k = t < x[1]! ? 0 : 1;
-    const u = (t - x[k]!) / (x[k + 1]! - x[k]!);
-    out[0] = lerp(y[k]!, y[k + 1]!, u); out[1] = lerp(ys[k]!.a, ys[k + 1]!.a, u); out[2] = lerp(ys[k]!.b, ys[k + 1]!.b, u);
+    const t = (L - low) / step, u = t * t * (3 - 2 * t);
+    out[0] = lerp(to.dark.L, to.main.L, u); out[1] = lerp(to.dark.a, to.main.a, u); out[2] = lerp(to.dark.b, to.main.b, u);
   }
 }
 
@@ -291,29 +386,35 @@ export function blendHairTones(start: HairTones, end: HairTones, index: Uint8Arr
   return { tones, index };
 }
 
-// A split dye needs two outputs, even on mirrored UVs. Share the Lab conversion and bilateral filter.
-export function recolorHairAtlases(
-  image: RgbaPixels, from: BorrowedHairTones | HairTones, targets: (HairTones | HairPalette)[], skin: SkinSwap | null
-) {
-  const outputs = targets.map(to => ({
+// The noise filter's weight per lightness difference, in 1/32 steps up to 16 (beyond, nothing).
+const NOISE_WEIGHT = Float64Array.from({ length: 513 }, (_, k) => (k < 512 ? Math.exp(-((k / 32) ** 2) / 12.5) : 0));
+
+/**
+ * The image recoloured, one output per target: every texel's lightness, relative to the hair's own flat tones there
+ * (`from`), moves onto the target's tones (mapTone). The colour comes from the target alone. Alpha stays. A split dye
+ * needs two outputs, even on mirrored UVs; they share the Lab conversion and the noise filter. Texels outside `near`
+ * stay as they are.
+ */
+export function recolorHairAtlases(image: RgbaPixels, from: HairBases, targets: (HairTones | HairPalette)[], skin: SkinSwap | null = null, near: Uint8Array | null = null) {
+  const outputs = targets.map((to) => ({
     pixels: image.data.slice(),
     index: "index" in to ? to.index : null,
     tones: "index" in to ? to.tones : [to],
   }));
-  const groups = "groups" in from ? from.groups : [{ a: 0, b: 0, tones: from }];
-  const sigma = "groups" in from ? from.sigma : 1;
   const { width, height } = image;
-  const near = (t: HairTone, u: HairTone) => Math.hypot(t.L - u.L, t.a - u.a, t.b - u.b) < SKIN_TONE_GUARD;
-  const skinSwap = skin && !groups.some((g) => [g.tones.dark, g.tones.main, g.tones.high].some((t) => near(t, skin.from))) ? skin : null;
+  const alike = (t: HairTone, u: HairTone) => distance(t.L - u.L, t.a - u.a, t.b - u.b) < SKIN_TONE_GUARD;
+  const skinSwap = skin && ![from.tones.dark, from.tones.main, from.tones.high].some((t) => alike(t, skin.from)) ? skin : null;
   const all = new Float32Array(width * height * 3);
-  for (let i = 0; i < width * height; i++) srgbToLab(image.data[i * 4]!, image.data[i * 4 + 1]!, image.data[i * 4 + 2]!, all, i * 3);
+  const read = labReader(image);
+  for (let i = 0; i < width * height; i++) read(i, all, i * 3);
   // Lightness without the texture's compression noise (a 5 x 5 bilateral filter: steps under ~3 are smoothed, strand
   // lines and tone edges stay).
-  const lab = new Float32Array(3), mapped = new Float32Array(3);
-  let previous = NaN;
+  const mapped = new Float32Array(3);
+  let previous = NaN, previousDark = NaN, previousMain = NaN;
   for (let y = 0; y < height; y++) {
     for (let x = 0; x < width; x++) {
       const i = y * width + x;
+      if (near && !near[i]) { previous = NaN; continue; }
       const centre = all[i * 3]!;
       let sum = 0, weight = 0;
       for (let dy = -2; dy <= 2; dy++) {
@@ -323,59 +424,84 @@ export function recolorHairAtlases(
           const xx = x + dx;
           if (xx < 0 || xx >= width) continue;
           const v = all[(yy * width + xx) * 3]!;
-          const w = v === centre ? 1 : Math.exp(-((v - centre) ** 2) / 12.5);
+          const w = NOISE_WEIGHT[Math.min(NOISE_WEIGHT.length - 1, Math.round(Math.abs(v - centre) * 32))]!;
           sum += w * v; weight += w;
         }
       }
-      // Flat painted areas repeat exactly, including the smoothed lightness. Keep each pixel's own alpha.
       const lightness = Math.fround(sum / weight);
-      const repeat = lightness === previous && centre === all[i * 3 - 3]
+      const dark = from.dark ? from.dark[i]! : from.tones.dark.L, main = from.main ? from.main[i]! : from.tones.main.L;
+      // Flat painted areas repeat exactly, including the smoothed lightness. Keep each pixel's own alpha.
+      const repeat = lightness === previous && dark === previousDark && main === previousMain && centre === all[i * 3 - 3]
         && all[i * 3 + 1] === all[i * 3 - 2] && all[i * 3 + 2] === all[i * 3 - 1];
-      previous = lightness;
-      lab[0] = lightness; lab[1] = all[i * 3 + 1]!; lab[2] = all[i * 3 + 2]!;
+      previous = lightness; previousDark = dark; previousMain = main;
       for (const { pixels: out, tones, index } of outputs) {
         const target = index ? index[i]! : 0;
         if (repeat && (!index || target === index[i - 1])) {
           for (let c = 0; c < 3; c++) out[i * 4 + c] = out[i * 4 - 4 + c]!;
           continue;
         }
-        let L = 0, a = 0, b = 0, total = 0;
-        for (const group of groups) {
-          const d = Math.hypot(lab[1]! - group.a, lab[2]! - group.b);
-          const w = groups.length === 1 ? 1 : Math.exp(-(d * d) / (2 * sigma * sigma)) + 1e-9;
-          mapTone(lab[0]!, group.tones, tones[target]!, mapped);
-          L += w * mapped[0]!; a += w * mapped[1]!; b += w * mapped[2]!; total += w;
-        }
-        let rL = L / total, rA = a / total, rB = b / total;
+        mapTone(lightness, dark, main, tones[target]!, mapped);
         if (skinSwap) {
-          const d = Math.hypot(all[i * 3]! - skinSwap.from.L, all[i * 3 + 1]! - skinSwap.from.a, all[i * 3 + 2]! - skinSwap.from.b);
+          const d = distance(all[i * 3]! - skinSwap.from.L, all[i * 3 + 1]! - skinSwap.from.a, all[i * 3 + 2]! - skinSwap.from.b);
           const k = Math.min(1, Math.max(0, (SKIN_FAR - d) / (SKIN_FAR - SKIN_NEAR)));
-          rL += (skinSwap.to.L - rL) * k; rA += (skinSwap.to.a - rA) * k; rB += (skinSwap.to.b - rB) * k;
+          mapped[0]! += (skinSwap.to.L - mapped[0]!) * k; mapped[1]! += (skinSwap.to.a - mapped[1]!) * k; mapped[2]! += (skinSwap.to.b - mapped[2]!) * k;
         }
-        labToSrgb(Math.min(100, Math.max(0, rL)), rA, rB, out, i * 4);
+        labToSrgb(Math.min(100, Math.max(0, mapped[0]!)), mapped[1]!, mapped[2]!, out, i * 4);
       }
     }
   }
-  return outputs.map(o => o.pixels);
+  return outputs.map((o) => o.pixels);
 }
 
-/** One atlas to recolour, with nothing but pixels and masks in it: it can go to a worker (hairRecolor.worker.ts). */
+// Hair samples this many texels past its UVs' at most (a few hairs' reach 2 texels over the atlas's border).
+const REACH = 4;
+
+/** The texels a hair may sample: those of its mask, around them and along the atlas's border. */
+export function texelsNear(mask: Uint8Array, width: number, height: number): Uint8Array {
+  const rows = new Uint8Array(mask.length), near = new Uint8Array(mask.length);
+  for (let i = 0; i < mask.length; i++) {
+    if (!mask[i]) continue;
+    const x = i % width;
+    rows.fill(1, i - Math.min(x, REACH), i + Math.min(width - 1 - x, REACH) + 1);
+  }
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const i = y * width + x;
+      if (x < REACH || y < REACH || x >= width - REACH || y >= height - REACH) near[i] = 1;
+      if (rows[i]) for (let k = Math.max(0, y - REACH); k <= Math.min(height - 1, y + REACH); k++) near[k * width + x] = 1;
+    }
+  }
+  return near;
+}
+
+/** One atlas to recolour, with nothing but pixels and masks in it: it can go to a worker (hairWork.ts). */
 export type HairRecolorJob = {
   donor: RgbaPixels;
+  donorValue: RgbaPixels | null;
+  /** The texels of the donor's hair, and those of its ornaments, which stay as painted. */
   donorMask: Uint8Array;
+  ornaments: Uint8Array | null;
+  /** What the hair turns to: the wearer's tones. */
+  targets: (HairTones | HairPalette)[];
   palette: RgbaPixels;
-  /** What the hair turns to; without targets, the tones of the wearer's hair (`paletteMask` in the palette). */
-  targets: (HairTones | HairPalette)[] | null;
-  paletteMask: Uint8Array | null;
   /** The two faces' skin. The skin painted on the hair (a hairline's gaps) takes the wearer's. */
   donorSkin: Uint8Array | null;
   paletteSkin: Uint8Array | null;
 };
 
 /** The atlas once per target. */
-export function recolorHair({ donor, donorMask, palette, targets, paletteMask, donorSkin, paletteSkin }: HairRecolorJob): Uint8Array[] {
-  const to = targets ?? [hairTones(palette, paletteMask!)];
+export function recolorHair({ donor, donorValue, donorMask, ornaments, targets, palette, donorSkin, paletteSkin }: HairRecolorJob): Uint8Array[] {
+  const hair = ornaments ? donorMask.map((v, i) => (ornaments[i] ? 0 : v)) : donorMask;
+  const near = texelsNear(donorMask, donor.width, donor.height);
+  const from = hairBases(donor, hairClasses(donor, hair, donorValue), near);
+  if (!from) throw new Error("the borrowed hair covers no texel");
   const fromSkin = donorSkin ? medianTone(donor, donorSkin) : null;
   const toSkin = paletteSkin ? medianTone(palette, paletteSkin) : null;
-  return recolorHairAtlases(donor, borrowedHairTones(donor, donorMask), to, fromSkin && toSkin ? { from: fromSkin, to: toSkin } : null);
+  const atlases = recolorHairAtlases(donor, from, targets, fromSkin && toSkin ? { from: fromSkin, to: toSkin } : null, near);
+  if (ornaments) {
+    for (const pixels of atlases) {
+      for (let i = 0; i < ornaments.length; i++) if (ornaments[i]) for (let c = 0; c < 3; c++) pixels[i * 4 + c] = donor.data[i * 4 + c]!;
+    }
+  }
+  return atlases;
 }

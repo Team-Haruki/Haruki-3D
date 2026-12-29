@@ -225,19 +225,27 @@ and hair controller, untouched, so its SpringBone runs as the donor's) with the 
 and eye controller put back, the Face mesh's bones rebound by path. It is assembled the way a hair bundle joins its own
 face and hair: a Face mesh's skin ends in an open outer edge that runs all the way under the Hair mesh's cap (the cap
 stands in for the scalp), so the role's face takes the donor face's outer edge (`src/original/faceConform.ts`: each
-outer edge vertex moves to the donor's edge in the same direction from the head's centre, the skin within 2 cm
-following and fading out, the eyes, nose, mouth and cheeks and the neck seam staying). The Hair mesh then moves out
-by millimetres per direction where the role's face (its own skin island, not the ears) still reaches farther than the
-donor's. The face's colour texture is redrawn around the new hair (`src/original/faceHairShadow.ts`): the forehead's
-painted bang shadow from the hair's geometry (a face texel is under the bangs when the hair at its angle and height
+outer edge vertex moves to the donor's edge in the same order along it, the skin within 2 cm follows and fades out, and
+the eyes, nose, mouth and cheeks and the neck seam stay). The donor's ears replace the role's: the hair is cut out around
+them, and no two characters' ears have the same outline. Where the donor has skin and the role's face has none (the nape
+of a character whose own hair covers it, the corners between two edge vertices), the donor's skin is added to the Face
+mesh. Added skin and ears use the role's atlas, on which every character's face lies alike. The Hair mesh moves out or in
+where the role's face (its own skin island, not the ears) still reaches farther or less far than the donor's.
+The face's colour texture is redrawn around the new hair (`src/original/faceHairShadow.ts`): the forehead's painted bang
+shadow from the hair's geometry (a face texel is under the bangs when the hair at its angle and height
 around the head's vertical axis lies farther out), at the strength the role's own painted shadow has at that height;
 the sides (temples, behind the ears) and the rest in the role's skin colour; the ear and small islands as painted.
 The Hair material's `_MainTex` / `_ShadowTex` are copies of the donor's atlas recoloured whole
-(`src/original/hairRecolor.ts`; only the borrowed Hair mesh samples them): each hair texture is painted in a darker
-and a main tone with a highlight above; the tones are found by a two-way split of lightness, and every texel maps
-piecewise-linearly (steps stretched at most 1.5 times, lightness denoised first) from the donor's tones onto the role's
-in Lab, colour the role's base colour alone. A gradient or two-tone donor (two hue groups) maps each group from its own
-tones, so its gradient is gone. Skin painted on the hair (a hairline's gaps) takes the role's skin colour.
+(`src/original/hairRecolor.ts`; only the borrowed Hair mesh samples them). A hair is painted in a darker and a main
+flat tone with lines and highlights on them, and its `_ValueTex` (blue: 0 or 0.5) tells the two apart. The donor's own
+flat colours, its dyes included, become the role's two, taken the same way from its default hair; lines and highlights
+keep their lightness relative to them, no brighter than the role's own highlights. The colour is the role's alone; a
+role whose default hair runs from one colour to another (roots to tips, left to right) keeps that on the borrowed hair.
+Ornaments modelled into the Hair mesh keep their own colours (`src/original/hairOrnaments.ts`): small pieces in a
+colour the hair has none of that have a hole through them (a hair tie, a buckle) or stand apart from the hair (An's
+stars, rings), and clips, which the value texture marks. Streaks and under layers in another dye are hair and take the
+role's colours, as do ties in the hair's own colour.
+Skin painted on the hair (a hairline's gaps) takes the role's skin colour.
 Hosts should offer donors of the same head group only (the game's genders, `secret` with `female`).
 
 `motionRoleId` picks the motion independently of the character, `motionType` which of its motions plays. The engine
